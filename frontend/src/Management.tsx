@@ -569,10 +569,10 @@ export function WorkspaceSettings({
             onChange={(value) =>
               setSettings({ ...settings, langsmithEnabled: value })
             }
-            label="LangSmith 评估同步"
+            label="LangSmith 实验评估"
             description={
               bootstrap.capabilities.langsmith
-                ? "完成评估后上传问题、回答、参考答案、引用内容与评分。"
+                ? "LLM 评估通过 LangSmith 实验运行，记录问题、回答、参考答案、引用内容与评分。"
                 : "请先在后端配置 LANGSMITH_API_KEY"
             }
             disabled={!bootstrap.capabilities.langsmith}

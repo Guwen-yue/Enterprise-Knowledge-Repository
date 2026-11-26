@@ -28,15 +28,6 @@ export function keywordRanking(question: string, sources: RetrievedSource[]) {
   }).filter((row) => row.score > 0).sort((a, b) => b.score - a.score);
 }
 
-export function cosine(a: number[], b: number[]) {
-  if (a.length !== b.length) return 0;
-  let dot = 0, aa = 0, bb = 0;
-  for (let index = 0; index < a.length; index++) {
-    dot += a[index] * b[index]; aa += a[index] ** 2; bb += b[index] ** 2;
-  }
-  return aa && bb ? dot / Math.sqrt(aa * bb) : 0;
-}
-
 export function mergeRanks(lists: RetrievedSource[][]) {
   const scores = new Map<string, RetrievedSource>();
   for (const list of lists) list.forEach((source, index) => {

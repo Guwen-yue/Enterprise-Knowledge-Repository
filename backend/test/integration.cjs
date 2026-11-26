@@ -9,6 +9,7 @@ const { readFileSync, existsSync } = require('node:fs');
 const { parse } = require('dotenv');
 const { DataSource } = require('typeorm');
 const { AiProviderService } = require('../dist/ai/ai-provider.service');
+const { KnowledgeService } = require('../dist/knowledge/knowledge.service');
 const { DocumentContentService } = require('../dist/knowledge/document-content.service');
 
 // Exercise the compiled Nest application in Node's real runtime. This avoids Jest VM
@@ -113,6 +114,28 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
     await api().post('/api/search').set('Authorization', auth(viewerToken)).send({ question: 'x', webEnabled: true }).expect(400);
   });
 
+  it('uses pgvector for authorized chunks and ignores mismatched models and dimensions', async () => {
+    const db = app.get(DataSource);
+    const knowledge = app.get(KnowledgeService);
+    const ai = app.get(AiProviderService);
+    const rows = await db.query('SELECT id::text, document_id::text FROM kh_rag_chunk');
+    const sharedId = rows.find((row) => row.document_id === sharedDocId).id;
+    const privateId = rows.find((row) => row.document_id === privateDocId).id;
+    await knowledge.setEmbedding(sharedId, 'test-v1', [1, 1]);
+    await knowledge.setEmbedding(privateId, 'test-v1', [1, 0]);
+    assert.deepEqual(await knowledge.searchEmbeddings([sharedId], 'different-model', [1, 0]), []);
+    assert.deepEqual(await knowledge.searchEmbeddings([sharedId], 'test-v1', [1, 0, 0]), []);
+    Object.assign(ai, { enabled: true, embed: async () => [[1, 0]] });
+    try {
+      const res = await api().post('/api/search').set('Authorization', auth(viewerToken))
+        .send({ question: '与文档无相同词项', strategy: 'semantic', queryExpansion: false }).expect(201);
+      assert.deepEqual(res.body.sources.map((source) => source.id), [sharedId]);
+      assert.ok(res.body.sources[0].channels.some((channel) => channel.includes('pgvector')));
+    } finally {
+      ai.enabled = false;
+    }
+  });
+
   it('persists a complete SSE round, owner scopes sessions and hides revoked source pairs', async () => {
     conversationId = (await api().post('/api/conversations').set('Authorization', auth(viewerToken)).expect(201)).body.id;
     const stream = await api().post('/api/conversations/' + conversationId + '/messages').set('Authorization', auth(viewerToken))
@@ -130,11 +153,11 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
 
   it('updates Mongo正文 and clears old vectors; parses uploads and rejects unsupported files', async () => {
     const db = app.get(DataSource);
-    await db.query('UPDATE kh_rag_chunk SET embedding=$1 WHERE document_id=$2',
-      [JSON.stringify({ model: 'test-v1', vector: [1, 0] }), sharedDocId]);
+    await db.query('UPDATE kh_rag_chunk SET embedding_vector=$1::vector, embedding_model=$2 WHERE document_id=$3',
+      ['[1,0]', 'test-v1', sharedDocId]);
     await api().patch('/api/documents/' + sharedDocId).set('Authorization', auth(adminToken))
       .send({ title: '已更新', content: '更新后报销期限为五个工作日。' }).expect(200);
-    const [counts] = await db.query('SELECT COUNT(embedding)::int AS indexed FROM kh_rag_chunk WHERE document_id=$1', [sharedDocId]);
+    const [counts] = await db.query('SELECT COUNT(embedding_vector)::int AS indexed FROM kh_rag_chunk WHERE document_id=$1', [sharedDocId]);
     assert.equal(counts.indexed, 0);
     assert.ok((await app.get(DocumentContentService).get(sharedDocId)).content.includes('五个工作日'));
     await api().post('/api/documents/upload').set('Authorization', auth(adminToken))

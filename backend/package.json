@@ -23,6 +23,7 @@
     "probe:model": "node scripts/probe-model.cjs"
   },
   "dependencies": {
+    "@langchain/langgraph": "^1.7.5",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^12.1.1",
     "@nestjs/core": "^11.0.1",

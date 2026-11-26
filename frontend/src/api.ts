@@ -90,6 +90,7 @@ export type Scores = Record<
 export type Evaluation = {
   id: string;
   dataset_id: string;
+  langsmithUrl?: string | null;
   status: string;
   mode: string;
   strategy: string;

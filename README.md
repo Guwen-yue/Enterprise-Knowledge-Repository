@@ -9,9 +9,9 @@
     backend/src/team/          原团队实体与查询服务
     backend/src/knowledge/     文档元数据、Mongo 正文、知识空间与授权片段
     backend/src/ai/            模型、嵌入、重排和外部索引适配
-    backend/src/rag/           五种检索策略与证据约束
+    backend/src/rag/           LangGraph 检索策略与证据约束
     backend/src/conversation/  原 kh_ai_session / kh_ai_message、SSE 对话
-    backend/src/evaluation/    数据集、持久化评估进度、独立 Judge、可选 LangSmith
+    backend/src/evaluation/    数据集、持久化评估进度、独立 Judge、可选 LangSmith 实验
     backend/src/system/        初始化、设置、审计
     frontend/src/             登录、对话、文档、检索、评估、权限与设置界面
 
@@ -55,14 +55,14 @@ Compose 使用独立项目名和命名卷，避免与原项目容器或卷混用
 ## 使用
 
 1. 上传 TXT、MD、CSV、DOCX 或有文本层的 PDF；可直接创建文档，选择知识空间及访问角色。
-2. 在设置页建立语义索引；这会将当前授权片段发送给配置的嵌入服务。编辑文档后需重新建立向量。
+2. 在设置页建立语义索引；这会将当前授权片段发送给配置的嵌入服务，并将向量写入 `kh_rag_chunk.embedding_vector`（pgvector）。编辑文档后需重新建立向量。
 3. 对话页提供流式回答、句内引用、原文和检索轨迹。检索实验室支持混合、语义、路由、多步和联网策略。
 4. 评估页导入问答集，执行本地词项诊断或事实依据、帮助性、检索相关性三个独立 LLM Judge。
 5. 成员管理使用原角色编码和实际权限矩阵；管理员可修改个人追加权限和文档访问范围。
 
-联网及 LangSmith 上传默认关闭。管理员启用后，联网问题会发送给搜索服务；LangSmith 会收到评估问题、回答、参考答案、上下文和分数。此次验收没有启用二者。
+联网及 LangSmith 上传默认关闭。管理员启用后，联网问题会发送给搜索服务；启用 LangSmith 后，LLM 评估在数据集实验中记录问题、回答、参考答案、引用内容和分数，评估页会提供实验链接。
 
-Milvus / Elasticsearch 为可配置适配器，默认使用 PostgreSQL 内的片段与向量进行 BM25、余弦及 RRF 融合；服务暂不可用时会明确提示降级。使用专属外部索引或集合。单次外部授权 ID 过滤上限为 10000，更大规模需按租户/ACL 分组设计索引。
+Milvus / Elasticsearch 为可配置适配器，默认使用 BM25 和 pgvector 的余弦查询，再用 RRF 融合；服务暂不可用时会明确提示降级。使用专属外部索引或集合。单次外部授权 ID 过滤上限为 10000，更大规模需按租户/ACL 分组设计索引。
 
 ## 验证与边界
 
@@ -74,6 +74,6 @@ Milvus / Elasticsearch 为可配置适配器，默认使用 PostgreSQL 内的片
 
     npm run probe:model -w backend
 
-本地诊断是词项覆盖率，不能代表事实正确率。当前版本面向单机整合验证，评估队列和对话互斥位于单进程内；多实例部署需共享任务队列、分布式锁与节点 ID。生产部署应关闭 DB_SYNCHRONIZE，审查数据库迁移，并配置 TLS、应用数据库账号、备份和容量监控。尚未完成公网部署、并发压测或所有外部服务联调。
+本地诊断是词项覆盖率，不能代表事实正确率。当前版本面向单机整合验证，评估队列和对话互斥位于单进程内；多实例部署需共享任务队列、分布式锁与节点 ID。生产部署应关闭 DB_SYNCHRONIZE，审查数据库迁移，并配置 TLS、应用数据库账号、备份和容量监控。关闭 `DB_SYNCHRONIZE` 的数据库升级时，先启用 `vector` 扩展，并对 `kh_rag_chunk` 添加 `embedding_vector vector`、`embedding_model text` 两列，以及对 `kh_evaluation_run` 添加 `langsmith_url text` 列。应用启动时会迁移旧 JSONB 向量。尚未完成公网部署或并发压测。
 
 实现映射见 docs/integration.md，具体验收结果见 docs/validation.md。

@@ -2,7 +2,7 @@ import { ConflictException, ForbiddenException, Injectable, NotFoundException, O
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
 import { Repository } from 'typeorm';
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { AuthUser } from '../auth/auth-user.interface';
 import { AiProviderService } from '../ai/ai-provider.service';
 import { ConversationService } from '../conversation/conversation.service';
@@ -62,7 +62,7 @@ export class EvaluationService implements OnApplicationBootstrap {
         else { restricted = true; results.push({ ...result, answer: '引用资料的访问权限已撤销', reference: '', sources: [], restricted: true }); }
       }
       return { ...run, dataset_id: run.datasetId, created_at: run.createdAt,
-        results, summary: restricted ? {} : run.summary };
+        results, langsmithUrl: restricted ? null : run.langsmithUrl, summary: restricted ? {} : run.summary };
     }));
   }
 
@@ -96,50 +96,118 @@ export class EvaluationService implements OnApplicationBootstrap {
     return result;
   }
 
+  private async authorizedUser(run: EvaluationRunEntity) {
+    const user = await this.users.buildAuthUser(run.userId);
+    if (!user.permissions.includes('evaluation:run')) throw new ForbiddenException('评估权限已撤销');
+    return user;
+  }
+
+  private async predict(run: EvaluationRunEntity, question: string) {
+    const started = Date.now();
+    const user = await this.authorizedUser(run);
+    const prepared = await this.rag.prepareAnswer(user, question, { strategy: run.strategy });
+    let answer = '';
+    for await (const token of this.rag.generate(prepared, new AbortController().signal)) answer += token;
+    await this.checkSources(run, prepared.sources);
+    return { question, answer, sources: prepared.sources, warnings: prepared.warnings, latencyMs: Date.now() - started };
+  }
+
+  private async checkSources(run: EvaluationRunEntity, sources: RetrievedSource[]) {
+    const user = await this.authorizedUser(run);
+    if (!await this.conversations.canReadSources(user, sources)) throw new ForbiddenException('权限已变更，评估已停止');
+  }
+
+  private async score(run: EvaluationRunEntity, prediction: Awaited<ReturnType<EvaluationService['predict']>>, reference: string) {
+    const { question, answer, sources } = prediction;
+    const scores = run.mode === 'llm' ? await this.judges(question, answer, reference, sources)
+      : localJudges(question, answer, reference, sources);
+    await this.checkSources(run, sources);
+    run.results.push({ ...prediction, reference, scores });
+    run.summary = Object.fromEntries((Object.keys(scores) as Array<keyof Scores>).map((key) => [
+      key, run.results.reduce((sum, row) => sum + row.scores[key].score, 0) / run.results.length,
+    ]));
+    await this.runs.save(run);
+    return scores;
+  }
+
   private async execute(run: EvaluationRunEntity, dataset: DatasetEntity) {
+    let usingLangSmith = false;
     try {
-      for (const example of dataset.examples) {
-        const user = await this.users.buildAuthUser(run.userId);
-        if (!user.permissions.includes('evaluation:run')) throw new ForbiddenException('评估权限已撤销');
-        const started = Date.now();
-        const prepared = await this.rag.prepareAnswer(user, example.question, { strategy: run.strategy });
-        let answer = '';
-        for await (const token of this.rag.generate(prepared, new AbortController().signal)) answer += token;
-        const scores = run.mode === 'llm' ? await this.judges(example.question, answer, example.answer, prepared.sources)
-          : localJudges(example.question, answer, example.answer, prepared.sources);
-        const current = await this.users.buildAuthUser(run.userId);
-        if (!current.permissions.includes('evaluation:run') || !await this.conversations.canReadSources(current, prepared.sources)) {
-          throw new ForbiddenException('权限已变更，评估已停止');
+      usingLangSmith = run.mode === 'llm' && (await this.settings.get()).langsmithEnabled;
+      if (usingLangSmith) {
+        if (!this.ai.langsmithConfigured) throw new ConflictException('LangSmith 评估需要配置 API Key');
+        await this.runExperiment(run, dataset);
+      } else {
+        for (const example of dataset.examples) {
+          await this.score(run, await this.predict(run, example.question), example.answer);
         }
-        run.results.push({ question: example.question, reference: example.answer, answer,
-          sources: prepared.sources, scores, latencyMs: Date.now() - started, warnings: prepared.warnings });
-        run.summary = Object.fromEntries(['groundedness', 'helpfulness', 'relevance'].map((key: keyof Scores) => [
-          key, run.results.reduce((sum, r) => sum + r.scores[key].score, 0) / run.results.length,
-        ]));
-        await this.runs.save(run);
       }
       run.status = 'completed'; run.finishedAt = new Date(); await this.runs.save(run);
       await this.audit.record(run.userId, 'evaluation.completed', run.results.length + ' 个样例 · ' + run.mode);
-      if ((await this.settings.get()).langsmithEnabled && this.ai.langsmithConfigured) {
-        try { await this.exportRun(run); } catch { await this.audit.record(run.userId, 'langsmith.failed', '本地评估已保存，远端上传失败'); }
-      }
     } catch (error) {
-      await this.runs.update(run.id, { status: 'failed', error: error.getStatus ? error.message : '评估失败，请检查模型服务', finishedAt: new Date() });
+      const message = error instanceof ForbiddenException || error instanceof ConflictException ? error.message
+        : usingLangSmith ? 'LangSmith 实验未完成，请检查数据集、模型与 LangSmith 配置' : '评估失败，请检查模型服务';
+      await this.runs.update(run.id, { status: 'failed', error: message, finishedAt: new Date() });
+      if (usingLangSmith) await this.audit.record(run.userId, 'langsmith.failed', run.id);
     }
   }
 
-  private async exportRun(run: EvaluationRunEntity) {
+  private async runExperiment(run: EvaluationRunEntity, dataset: DatasetEntity) {
+    await this.authorizedUser(run);
     const { Client } = await import('langsmith');
+    const { evaluate } = await import('langsmith/evaluation');
     const client = new Client({ apiKey: this.config.getOrThrow<string>('LANGSMITH_API_KEY') });
-    for (const result of run.results) {
-      const id = randomUUID();
-      await client.createRun({ id, name: '知序评估 · ' + run.mode, run_type: 'chain',
-        project_name: this.config.get<string>('LANGSMITH_PROJECT', 'enterprise-knowledge-evaluation'),
-        inputs: { question: result.question }, outputs: { answer: result.answer, reference: result.reference, context: result.sources.map((s) => s.content) },
-        start_time: run.createdAt.getTime(), end_time: run.finishedAt!.getTime(),
-        extra: { metadata: { localRunId: run.id, strategy: run.strategy } } });
-      for (const [key, score] of Object.entries(result.scores)) await client.createFeedback(id, key, { score: score.score, comment: score.reason });
+    const project = this.config.get<string>('LANGSMITH_PROJECT', 'enterprise-knowledge-evaluation');
+    const version = createHash('sha256').update(JSON.stringify(dataset.examples)).digest('hex').slice(0, 12);
+    const name = `${project}-${dataset.id}-${version}`;
+    let remote = await client.hasDataset({ datasetName: name }) ? await client.readDataset({ datasetName: name }) : undefined;
+    if (!remote) {
+      try { remote = await client.createDataset(name, { description: dataset.name }); }
+      catch (error) {
+        if (!await client.hasDataset({ datasetName: name })) throw error;
+        remote = await client.readDataset({ datasetName: name });
+      }
     }
-    await this.audit.record(run.userId, 'langsmith.exported', run.id);
+    const existing = new Set<string>();
+    for await (const example of client.listExamples({ datasetId: remote.id })) existing.add(String(example.inputs.localExampleId));
+    const localExamples = dataset.examples.map((example, index) => ({ ...example, id: example.id ?? `legacy-${index}` }));
+    const missing = localExamples.filter((example) => !existing.has(example.id));
+    if (missing.length) await client.createExamples(missing.map((example) => ({
+      dataset_id: remote.id,
+      inputs: { localExampleId: example.id, question: example.question },
+      outputs: { reference: example.answer },
+    })));
+    const examples = new Map(localExamples.map((example) => [example.id, example]));
+    const predictions = new Map<string, Awaited<ReturnType<EvaluationService['predict']>>>();
+    const experiment = await evaluate(async (inputs) => {
+      const example = examples.get(String(inputs.localExampleId));
+      if (!example) throw new Error('LangSmith 样例无法关联本地数据集');
+      const prediction = await this.predict(run, example.question);
+      predictions.set(example.id, prediction);
+      return { answer: prediction.answer, context: prediction.sources.map((source) => source.content) };
+    }, {
+      data: remote.name, client, experimentPrefix: `${project}-${run.strategy}`, maxConcurrency: 1,
+      metadata: { localRunId: run.id, strategy: run.strategy, model: this.ai.model },
+      evaluators: [async ({ inputs }) => {
+        const id = String(inputs.localExampleId);
+        const prediction = predictions.get(id);
+        const example = examples.get(id);
+        if (!prediction || !example) throw new Error('LangSmith 样例未完成问答');
+        predictions.delete(id);
+        const scores = await this.score(run, prediction, example.answer);
+        return Object.entries(scores).map(([key, value]) => ({ key, score: value.score, comment: value.reason }));
+      }],
+    });
+    await client.awaitPendingTraceBatches();
+    const projectRun = await client.readProject({ projectName: experiment.experimentName });
+    const datasetUrl = await client.getDatasetUrl({ datasetId: remote.id });
+    const compareUrl = new URL(datasetUrl.replace(/\/$/, '') + '/compare');
+    compareUrl.searchParams.set('selectedSessions', projectRun.id);
+    run.langsmithUrl = compareUrl.toString();
+    await this.runs.update(run.id, { langsmithUrl: run.langsmithUrl });
+    if (run.results.length !== dataset.examples.length || experiment.results.some((row) => row.run.error || row.evaluationResults.results.length !== 3)) {
+      throw new Error('LangSmith 实验存在失败样例');
+    }
+    await this.audit.record(run.userId, 'langsmith.experiment', run.id);
   }
 }

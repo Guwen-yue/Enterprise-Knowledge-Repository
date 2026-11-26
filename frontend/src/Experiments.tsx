@@ -506,6 +506,9 @@ export function Evaluations({
               <Badge tone="neutral">{selected.results.length} 个样例</Badge>
             )}
           </div>
+          {selected?.langsmithUrl && (
+            <a href={selected.langsmithUrl} target="_blank" rel="noreferrer">查看 LangSmith 实验</a>
+          )}
           {selected?.error && (
             <div role="alert" className="inline-error">
               {selected.error}

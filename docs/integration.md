@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | 企业知识库 | auth / user / team / knowledge | 原模块结构、三层全局守卫、自定义装饰器、六表 RBAC、团队、原角色和权限码、PostgreSQL 元数据和 Mongo 正文 |
 | tlbb-rag | conversation / rag | 有据回答、相关性检查、追问补全、最近6轮完整历史、SSE、持久化对话及撤权检查 |
-| agentic-rag | rag / ai | 查询改写、BM25 + 语义召回、RRF、重排、智能路由、多步检索、可选联网和外部索引 |
-| LangSmith 评估 | evaluation | 标准问答数据集、三种独立 LLM Judge、本地诊断、持久化进度、可选远端导出 |
+| agentic-rag | rag / ai | LangGraph 环节编排、查询改写、BM25 + pgvector、RRF、重排、智能路由、多步检索、可选联网和外部索引 |
+| LangSmith 评估 | evaluation | 标准问答数据集、三种独立 LLM Judge、本地诊断、持久化进度、可选 LangSmith 数据集实验 |
 
 没有执行原 CLI 演示入口；辅助能力改为 Nest 可注入服务并服从主体的权限边界。数据库访问通过 TypeORM Repository / Mongoose Model；SQLite 只出现在显式的一次性旧数据迁移脚本。
 
@@ -48,4 +48,4 @@ backend/scripts/migrate-legacy.cjs 只读旧库，在 PostgreSQL 事务内映射
 
 ## 扩展限制
 
-本地向量逐项计算，适合当前资料规模。外部检索须回到本地授权片段映射；正文/元数据跨库用补偿协调，未宣称是分布式 ACID 事务。单进程评估任务启动前写库，逐样例保存，服务重启会将中断任务标为失败；后续多实例应接入共享队列与锁。
+pgvector 在数据库内对同模型、同维度的已授权向量计算余弦距离。外部检索须回到本地授权片段映射；正文/元数据跨库用补偿协调，未宣称是分布式 ACID 事务。单进程评估任务启动前写库，逐样例保存，服务重启会将中断任务标为失败；后续多实例应接入共享队列与锁。

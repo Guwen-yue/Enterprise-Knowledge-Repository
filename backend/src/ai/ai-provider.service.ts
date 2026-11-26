@@ -123,10 +123,11 @@ export class AiProviderService {
   }
 
   async webSearch(question: string, signal?: AbortSignal): Promise<RetrievedSource[]> {
-    const result = await this.request<{ data?: { webPages?: { value?: { name: string; url: string; summary?: string; snippet?: string }[] } } }>(
+    const result = await this.request<{ code?: number; data?: { webPages?: { value?: { name: string; url: string; summary?: string; snippet?: string }[] } } }>(
       'https://api.bochaai.com/v1/web-search', { query: question, count: 4, summary: true, freshness: 'noLimit' },
       { Authorization: 'Bearer ' + this.config.getOrThrow<string>('BOCHA_API_KEY') }, signal,
     );
+    if (result.code !== undefined && result.code !== 200) throw new BadGatewayException('联网搜索服务返回错误');
     return (result.data?.webPages?.value || []).filter((item) => /^https?:\/\//.test(item.url)).map((item, index) => ({
       id: 'web-' + index, documentId: null, title: item.name,
       content: (item.summary || item.snippet || '').slice(0, 2200), url: item.url,

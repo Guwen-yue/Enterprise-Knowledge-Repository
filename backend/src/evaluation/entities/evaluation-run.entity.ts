@@ -23,6 +23,8 @@ export class EvaluationRunEntity {
   strategy: 'hybrid' | 'semantic' | 'router' | 'multihop' | 'web';
   @Column({ type: 'text', nullable: true })
   error: string | null;
+  @Column({ name: 'langsmith_url', type: 'text', nullable: true })
+  langsmithUrl: string | null;
   @Column({ type: 'jsonb', default: [] })
   results: EvaluationResult[];
   @Column({ type: 'jsonb', default: {} })

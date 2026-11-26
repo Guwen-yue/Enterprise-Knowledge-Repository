@@ -23,4 +23,10 @@ export class DocumentChunkEntity {
 
   @Column({ type: 'jsonb', nullable: true })
   embedding: StoredEmbedding | null;
+
+  @Column({ name: 'embedding_vector', type: 'vector', nullable: true, select: false })
+  embeddingVector: number[] | null;
+
+  @Column({ name: 'embedding_model', type: 'text', nullable: true })
+  embeddingModel: string | null;
 }

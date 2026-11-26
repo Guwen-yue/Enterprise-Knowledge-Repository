@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import type { AuthUser } from '../auth/auth-user.interface';
@@ -29,7 +29,7 @@ export function splitDocument(content: string, size = 750, overlap = 120) {
 }
 
 @Injectable()
-export class KnowledgeService {
+export class KnowledgeService implements OnApplicationBootstrap {
   constructor(
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
@@ -43,6 +43,18 @@ export class KnowledgeService {
     private readonly ids: IdService,
     private readonly audit: AuditService,
   ) {}
+
+  async onApplicationBootstrap() {
+    await this.chunkRepo.query(`
+      UPDATE kh_rag_chunk
+      SET embedding_vector = (embedding->>'vector')::vector, embedding_model = embedding->>'model'
+      WHERE embedding_vector IS NULL AND embedding->>'model' IS NOT NULL
+        AND CASE WHEN jsonb_typeof(embedding->'vector') = 'array'
+                 THEN jsonb_array_length(embedding->'vector') BETWEEN 1 AND 16000
+                   AND NOT jsonb_path_exists(embedding, '$.vector[*] ? (@.type() != "number")')
+                 ELSE false END
+    `);
+  }
 
   canRead(user: AuthUser, document: DocumentEntity) {
     if (user.roles?.includes(RoleCode.ADMIN)) return true;
@@ -100,7 +112,7 @@ export class KnowledgeService {
     const counts = await this.chunkRepo.createQueryBuilder('chunk')
       .select('chunk.document_id', 'documentId')
       .addSelect('COUNT(*)::int', 'chunkCount')
-      .addSelect('COUNT(chunk.embedding)::int', 'indexedCount')
+      .addSelect('COUNT(chunk.embeddingVector)::int', 'indexedCount')
       .groupBy('chunk.document_id').getRawMany();
     return documents.map((doc) => ({
       ...this.toDocument(doc),
@@ -211,20 +223,35 @@ export class KnowledgeService {
     return { ok: true };
   }
 
-  async authorizedChunks(user: AuthUser, kbId?: string) {
+  async authorizedChunks(user: AuthUser, kbId?: string, includeVectors = false) {
     const documents = (await this.documentRepo.find({
       where: { deleted: false, status: 1, ...(kbId ? { spaceId: kbId } : {}) },
     })).filter((document) => this.canRead(user, document));
     if (!documents.length) return [];
     const byId = new Map(documents.map((document) => [document.id, document]));
-    const rows = await this.chunkRepo.createQueryBuilder('chunk')
-      .where('chunk.document_id IN (:...ids)', { ids: [...byId.keys()] }).getMany();
+    const query = this.chunkRepo.createQueryBuilder('chunk')
+      .select(['chunk.id', 'chunk.documentId', 'chunk.position', 'chunk.content', 'chunk.embeddingModel'])
+      .where('chunk.document_id IN (:...ids)', { ids: [...byId.keys()] });
+    if (includeVectors) query.addSelect('chunk.embeddingVector');
+    const rows = await query.getMany();
     return rows.map((chunk) => ({
       ...chunk, title: byId.get(chunk.documentId)!.title,
     }));
   }
 
-  async setEmbedding(id: string, embedding: DocumentChunkEntity['embedding']) {
-    await this.chunkRepo.update(id, { embedding });
+  async searchEmbeddings(ids: string[], model: string, vector: number[]) {
+    if (!ids.length) return [];
+    return this.chunkRepo.query<{ id: string; score: number }[]>(`
+      SELECT id::text, 1 - (embedding_vector <=> $3::vector) AS score
+      FROM kh_rag_chunk
+      WHERE id = ANY($1::bigint[]) AND embedding_model = $2
+        AND vector_dims(embedding_vector) = vector_dims($3::vector)
+      ORDER BY embedding_vector <=> $3::vector ASC NULLS LAST
+      LIMIT 30
+    `, [ids, model, JSON.stringify(vector)]);
+  }
+
+  async setEmbedding(id: string, model: string, vector: number[]) {
+    await this.chunkRepo.update(id, { embeddingModel: model, embeddingVector: vector });
   }
 }
