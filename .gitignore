@@ -1,0 +1,16 @@
+node_modules/
+.local/
+backend/dist/
+backend/coverage/
+backend/volumes/
+*.sqlite*
+*.db
+*.epub
+bootstrap-admin.txt
+frontend/dist/
+backend/data/
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo

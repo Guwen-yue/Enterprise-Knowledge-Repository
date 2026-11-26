@@ -1,0 +1,230 @@
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import type { AuthUser } from '../auth/auth-user.interface';
+import { RoleCode } from '../common/constants/roles';
+import { IdService } from '../common/id.service';
+import { AuditService } from '../system/audit.service';
+import { RoleEntity } from '../user/entities/role.entity';
+import { DocumentEntity } from './entities/document.entity';
+import { DocumentChunkEntity } from './entities/document-chunk.entity';
+import { KnowledgeSpaceEntity } from './entities/knowledge-space.entity';
+import { CreateDocumentDto, CreateSpaceDto, UpdateDocumentDto } from './dto/document.dto';
+import { DocumentContentService } from './document-content.service';
+
+export function splitDocument(content: string, size = 750, overlap = 120) {
+  const text = content.replace(/\r\n/g, '\n').trim();
+  const chunks: string[] = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + size, text.length);
+    if (end < text.length) {
+      const boundary = text.lastIndexOf('\n', end);
+      if (boundary > start + size / 2) end = boundary;
+    }
+    chunks.push(text.slice(start, end));
+    if (end === text.length) break;
+    start = Math.max(start + 1, end - overlap);
+  }
+  return chunks;
+}
+
+@Injectable()
+export class KnowledgeService {
+  constructor(
+    @InjectRepository(DocumentEntity)
+    private readonly documentRepo: Repository<DocumentEntity>,
+    @InjectRepository(DocumentChunkEntity)
+    private readonly chunkRepo: Repository<DocumentChunkEntity>,
+    @InjectRepository(KnowledgeSpaceEntity)
+    private readonly spaceRepo: Repository<KnowledgeSpaceEntity>,
+    @InjectRepository(RoleEntity)
+    private readonly roleRepo: Repository<RoleEntity>,
+    private readonly contents: DocumentContentService,
+    private readonly ids: IdService,
+    private readonly audit: AuditService,
+  ) {}
+
+  canRead(user: AuthUser, document: DocumentEntity) {
+    if (user.roles?.includes(RoleCode.ADMIN)) return true;
+    if (!user.permissions.includes('document:list')) return false;
+    const allowedRole = document.isPublic || document.accessRoles.some((role) => user.roles?.includes(role));
+    const allowedTeam = !document.teamId || user.teamIds.includes(document.teamId);
+    return allowedRole && allowedTeam;
+  }
+
+  async findAccessible(user: AuthUser, id: string) {
+    const document = await this.documentRepo.findOne({ where: { id, deleted: false } });
+    if (!document || !this.canRead(user, document)) {
+      throw new NotFoundException('文档不存在或没有访问权限');
+    }
+    return document;
+  }
+
+  async validateRoles(roles: string[]) {
+    const known = await this.roleRepo.find({ where: { status: 1 } });
+    if (!Array.isArray(roles) || !roles.length || roles.some((role) => !known.some((r) => r.roleCode === role))) {
+      throw new BadRequestException('请选择有效的可访问角色');
+    }
+    return [...new Set(roles)];
+  }
+
+  async spaces(user: AuthUser) {
+    const [spaces, documents] = await Promise.all([
+      this.spaceRepo.find({ order: { createdAt: 'ASC' } }),
+      this.documentRepo.find({ where: { deleted: false } }),
+    ]);
+    return spaces.map((space) => ({
+      ...space,
+      documentCount: documents.filter((doc) => doc.spaceId === space.id && this.canRead(user, doc)).length,
+    }));
+  }
+
+  async createSpace(user: AuthUser, dto: CreateSpaceDto) {
+    const name = dto.name.trim();
+    if (!name) throw new BadRequestException('空间名称不能为空');
+    const space = await this.spaceRepo.save({
+      id: this.ids.next(),
+      name,
+      description: dto.description?.trim() || '',
+      color: '#397d65',
+    });
+    await this.audit.record(user.userId, 'knowledge.space.create', space.id);
+    return { id: space.id };
+  }
+
+  async list(user: AuthUser, kbId?: string) {
+    const documents = (await this.documentRepo.find({
+      where: { deleted: false, ...(kbId ? { spaceId: kbId } : {}) },
+      order: { createdAt: 'DESC' },
+    })).filter((doc) => this.canRead(user, doc));
+    const counts = await this.chunkRepo.createQueryBuilder('chunk')
+      .select('chunk.document_id', 'documentId')
+      .addSelect('COUNT(*)::int', 'chunkCount')
+      .addSelect('COUNT(chunk.embedding)::int', 'indexedCount')
+      .groupBy('chunk.document_id').getRawMany();
+    return documents.map((doc) => ({
+      ...this.toDocument(doc),
+      chunkCount: counts.find((count) => count.documentId === doc.id)?.chunkCount || 0,
+      indexedCount: counts.find((count) => count.documentId === doc.id)?.indexedCount || 0,
+    }));
+  }
+
+  toDocument(doc: DocumentEntity) {
+    return {
+      id: doc.id, kbId: doc.spaceId, title: doc.title, roles: doc.accessRoles,
+      ownerId: doc.authorId, teamId: doc.teamId, fileType: doc.fileType,
+      byteSize: doc.byteSize, createdAt: doc.createdAt, status: doc.status,
+    };
+  }
+
+  async detail(user: AuthUser, id: string) {
+    const document = await this.findAccessible(user, id);
+    const record = await this.contents.get(document.id);
+    return { ...this.toDocument(document), content: record.content };
+  }
+
+  async create(user: AuthUser, dto: CreateDocumentDto, fileType = 'md') {
+    const title = dto.title.trim(), content = dto.content.trim();
+    if (!title || !content) throw new BadRequestException('标题与正文不能为空');
+    if (!await this.spaceRepo.existsBy({ id: dto.kbId })) throw new BadRequestException('知识空间不存在');
+    const roles = await this.validateRoles(dto.roles);
+    const admin = user.roles?.includes(RoleCode.ADMIN);
+    if (!admin && !roles.some((role) => user.roles?.includes(role))) {
+      throw new BadRequestException('文档访问范围必须包含你拥有的角色');
+    }
+    if (dto.teamId && !admin && !user.teamIds.includes(dto.teamId)) {
+      throw new ForbiddenException('没有该团队的访问权限');
+    }
+    const documentId = this.ids.next();
+    const contentId = await this.contents.create(documentId, content);
+    try {
+      await this.documentRepo.manager.transaction(async (manager) => {
+        await manager.getRepository(DocumentEntity).save({
+          id: documentId, title, contentId, authorId: user.userId, createBy: user.userId,
+          spaceId: dto.kbId, teamId: dto.teamId || null, accessRoles: roles, fileType,
+          byteSize: Buffer.byteLength(content), wordCount: content.length,
+          status: 1, isPublic: false, publishTime: new Date(),
+        });
+        const chunks = splitDocument(content).map((text, position) => ({
+          id: this.ids.next(), documentId, position, content: text, embedding: null,
+        }));
+        await manager.getRepository(DocumentChunkEntity).save(chunks, { chunk: 100 });
+      });
+    } catch (error) {
+      await this.contents.discard(documentId);
+      throw error;
+    }
+    await this.audit.record(user.userId, 'document.create', documentId);
+    return { id: documentId };
+  }
+
+  async update(user: AuthUser, id: string, dto: UpdateDocumentDto) {
+    await this.findAccessible(user, id);
+    const title = dto.title.trim(), content = dto.content.trim();
+    if (!title || !content) throw new BadRequestException('标题与正文不能为空');
+    let replaced: { previous: string; version: number } | undefined;
+    try {
+      await this.documentRepo.manager.transaction(async (manager) => {
+        const document = await manager.getRepository(DocumentEntity).findOne({
+          where: { id, deleted: false }, lock: { mode: 'pessimistic_write' },
+        });
+        if (!document || !this.canRead(user, document)) throw new NotFoundException('文档不存在');
+        const previous = await this.contents.get(id);
+        const changed = await this.contents.replace(id, content, previous.version);
+        replaced = { previous: previous.content, version: changed.version };
+        await manager.getRepository(DocumentEntity).update(id, {
+          title, byteSize: Buffer.byteLength(content), wordCount: content.length, updateBy: user.userId,
+        });
+        await manager.getRepository(DocumentChunkEntity).delete({ documentId: id });
+        await manager.getRepository(DocumentChunkEntity).save(
+          splitDocument(content).map((text, position) => ({
+            id: this.ids.next(), documentId: id, position, content: text, embedding: null,
+          })), { chunk: 100 },
+        );
+      });
+    } catch (error) {
+      if (replaced) await this.contents.compensate(id, replaced.previous, replaced.version);
+      throw error;
+    }
+    await this.audit.record(user.userId, 'document.update', id);
+    return { id };
+  }
+
+  async updateAccess(user: AuthUser, id: string, roles: string[]) {
+    await this.findAccessible(user, id);
+    const valid = await this.validateRoles(roles);
+    await this.documentRepo.update(id, { accessRoles: valid, updateBy: user.userId });
+    await this.audit.record(user.userId, 'document.access', id);
+    return { ok: true };
+  }
+
+  async remove(user: AuthUser, id: string) {
+    await this.findAccessible(user, id);
+    await this.documentRepo.manager.transaction(async (manager) => {
+      await manager.getRepository(DocumentEntity).update(id, { deleted: true, updateBy: user.userId });
+      await manager.getRepository(DocumentChunkEntity).delete({ documentId: id });
+    });
+    try { await this.contents.softDelete(id); } catch {
+      await this.audit.record(user.userId, 'document.content_cleanup_pending', id);
+    }
+    await this.audit.record(user.userId, 'document.delete', id);
+    return { ok: true };
+  }
+
+  async authorizedChunks(user: AuthUser, kbId?: string) {
+    const documents = (await this.documentRepo.find({
+      where: { deleted: false, status: 1, ...(kbId ? { spaceId: kbId } : {}) },
+    })).filter((document) => this.canRead(user, document));
+    if (!documents.length) return [];
+    const byId = new Map(documents.map((document) => [document.id, document]));
+    const rows = await this.chunkRepo.createQueryBuilder('chunk')
+      .where('chunk.document_id IN (:...ids)', { ids: [...byId.keys()] }).getMany();
+    return rows.map((chunk) => ({
+      ...chunk, title: byId.get(chunk.documentId)!.title,
+    }));
+  }
+
+  async setEmbedding(id: string, embedding: DocumentChunkEntity['embedding']) {
+    await this.chunkRepo.update(id, { embedding });
+  }
+}

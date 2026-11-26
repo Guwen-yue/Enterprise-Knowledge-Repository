@@ -1,0 +1,22 @@
+{
+  "name": "zhixu-enterprise-rag",
+  "private": true,
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n API,WEB -c green,cyan \"npm run dev -w backend\" \"npm run dev -w frontend\"",
+    "build": "npm run build -w backend && npm run build -w frontend",
+    "start": "npm run start:prod -w backend",
+    "test": "npm run test -w backend && npm run check -w frontend",
+    "test:e2e": "npm run test:e2e -w backend"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}
