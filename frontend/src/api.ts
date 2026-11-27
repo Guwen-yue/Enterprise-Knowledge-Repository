@@ -9,11 +9,12 @@ export type User = {
   directPermissions?: string[];
 };
 export type Settings = {
-  strategy: string;
   topK: number;
   rerank: boolean;
   queryExpansion: boolean;
-  webEnabled: boolean;
+  channels: { vector: boolean; keyword: boolean };
+  deepSearch: boolean;
+  webMode: "off" | "manual" | "auto";
   langsmithEnabled: boolean;
 };
 export type KB = {

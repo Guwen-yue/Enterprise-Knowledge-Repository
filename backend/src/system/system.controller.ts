@@ -37,9 +37,8 @@ export class SystemController {
   @Put('settings')
   @RequirePermission('system:settings')
   async save(@CurrentUser() user: AuthUser, @Body() dto: SettingsDto) {
-    const { kbId, ...settings } = dto;
-    const result = await this.settings.save(settings);
-    await this.audit.record(user.userId, 'system.settings', JSON.stringify(settings));
+    const result = await this.settings.save(dto);
+    await this.audit.record(user.userId, 'system.settings', JSON.stringify(dto));
     return result;
   }
 

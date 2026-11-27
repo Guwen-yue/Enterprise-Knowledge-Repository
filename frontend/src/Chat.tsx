@@ -12,13 +12,12 @@ import {
   Network,
   PanelRightClose,
   ShieldCheck,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
 import { api, post, streamChat } from "./api";
 import type { Bootstrap, Message, Source, Step } from "./api";
-import { Mark, Badge, Markdown, strategies } from "./ui";
+import { Mark, Badge, Markdown } from "./ui";
 export default function Chat({
   bootstrap,
   conversationId,
@@ -37,7 +36,6 @@ export default function Chat({
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(false),
     [kbId, setKbId] = useState(""),
-    [strategy, setStrategy] = useState(bootstrap.settings.strategy),
     [sources, setSources] = useState<Source[]>([]),
     [steps, setSteps] = useState<Step[]>([]),
     [selectedSource, setSelectedSource] = useState(0),
@@ -127,7 +125,7 @@ export default function Chat({
       }
       await streamChat(
         target,
-        { question: value.trim(), strategy, kbId: kbId || undefined },
+        { question: value.trim(), kbId: kbId || undefined },
         (event, data) => {
           if (event === "token")
             setMessages((all) =>
@@ -403,22 +401,6 @@ export default function Chat({
                     {bootstrap.knowledgeBases.map((kb) => (
                       <option value={kb.id} key={kb.id}>
                         {kb.name}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown size={12} />
-                </label>
-                <label className="select-pill">
-                  <Sparkles size={14} />
-                  <select
-                    aria-label="选择检索策略"
-                    value={strategy}
-                    onChange={(e) => setStrategy(e.target.value)}
-                    disabled={busy}
-                  >
-                    {strategies.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
                       </option>
                     ))}
                   </select>

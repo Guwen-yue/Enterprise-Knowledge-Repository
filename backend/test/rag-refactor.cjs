@@ -46,7 +46,7 @@ function fixture(options = {}) {
     webSearch: async () => { stats.web++; return [{ ...source('web-1', '公开退换货政策的实质内容'), documentId: null, source: 'web', url: 'https://example.org/policy' }]; },
     stream: async function* () { if (options.offline) throw new Error('offline'); yield '有依据的回答 [1]'; },
   };
-  const settings = { get: async () => ({ ...DEFAULT_SETTINGS, webEnabled: options.webEnabled || false }) };
+  const settings = { get: async () => ({ ...DEFAULT_SETTINGS, webMode: options.webEnabled ? 'auto' : 'off' }) };
   const rag = new RagService(knowledge, settings, ai, { publish: async () => ({ published: 0 }) }, { record: async () => {} });
   return { rag, stats, ai, knowledge };
 }
@@ -140,7 +140,7 @@ describe('RAG refactor regression', () => {
       if (prompt.includes('检查证据是否覆盖')) { plans++; return { enough: false, query: '证据补全实体后的问题' }; }
       throw new Error('Unexpected model invocation');
     } });
-    const result = await rag.retrieve(user, '多跳问题', { strategy: 'multihop' });
+    const result = await rag.retrieve(user, '多跳问题', { deepSearch: true });
     assert.equal(plans, 1);
     assert.deepEqual(stats.embedCalls.map((batch) => batch.length), [4, 1]);
     assert.ok(result.queries.includes('证据补全实体后的问题'));

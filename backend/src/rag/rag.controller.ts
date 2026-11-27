@@ -12,7 +12,8 @@ export class RagController {
   @Post('search')
   @RequirePermission('search')
   search(@CurrentUser() user: AuthUser, @Body() dto: SearchDto) {
-    return this.ragService.retrieve(user, dto.question, dto);
+    const { question, ...options } = dto;
+    return this.ragService.retrieve(user, question, options);
   }
 
   @Post('index/embeddings')

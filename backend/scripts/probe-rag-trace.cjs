@@ -23,7 +23,7 @@ async function main() {
   const conversation = process.argv[2] ? { id: process.argv[2] } : await api('/conversations', {});
   if (!process.argv[2]) {
     const stream = await api('/conversations/' + conversation.id + '/messages', {
-      question: '质量问题换货运费由谁承担？', strategy: 'hybrid', queryExpansion: true,
+      question: '质量问题换货运费由谁承担？', queryExpansion: true,
     });
     assert.match(stream, /event: done/);
   }

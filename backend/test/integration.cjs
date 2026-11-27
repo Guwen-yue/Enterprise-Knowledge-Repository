@@ -128,7 +128,7 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
     Object.assign(ai, { enabled: true, embed: async () => [[1, 0]] });
     try {
       const res = await api().post('/api/search').set('Authorization', auth(viewerToken))
-        .send({ question: '与文档无相同词项', strategy: 'semantic', queryExpansion: false }).expect(201);
+        .send({ question: '与文档无相同词项', channels: { vector: true, keyword: false }, queryExpansion: false }).expect(201);
       assert.deepEqual(res.body.sources.map((source) => source.id), [sharedId]);
       assert.ok(res.body.sources[0].channels.some((channel) => channel.includes('pgvector')));
     } finally {

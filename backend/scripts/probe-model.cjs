@@ -27,7 +27,7 @@ async function main() {
   assert.ok(vector.length > 100);
   const chat = await api('/conversations', {});
   const text = await api('/conversations/' + chat.id + '/messages',
-    { question: '质量问题换货运费由谁承担？', strategy: 'hybrid', queryExpansion: false });
+    { question: '质量问题换货运费由谁承担？', queryExpansion: false });
   assert.match(text, /event: done/);
   const saved = await api('/conversations/' + chat.id);
   const answer = saved.messages.at(-1);
@@ -46,6 +46,6 @@ async function main() {
   for (const metric of ['groundedness', 'helpfulness', 'relevance']) assert.equal(typeof run.summary[metric], 'number');
   console.log(JSON.stringify({ model: ai.model, embeddingDimensions: vector.length, sources: answer.sources.length,
     answer: answer.content, evaluation: { id: run.id, status: run.status, scores: run.summary },
-    webEnabled: bootstrap.settings.webEnabled, langsmithEnabled: bootstrap.settings.langsmithEnabled }));
+    webMode: bootstrap.settings.webMode, langsmithEnabled: bootstrap.settings.langsmithEnabled }));
 }
 main().catch((error) => { console.error(error.message); process.exitCode = 1; });

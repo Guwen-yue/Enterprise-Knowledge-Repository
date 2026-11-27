@@ -24,7 +24,7 @@ async function main() {
   for (let sample = 0; sample <= samples; sample++) {
     const start = performance.now();
     const result = await api('/search', {
-      question: '质量问题换货运费由谁承担？', strategy: 'hybrid', queryExpansion: true, rerank: true, topK: 5,
+      question: '质量问题换货运费由谁承担？', queryExpansion: true, rerank: true, topK: 5,
     });
     const elapsed = performance.now() - start;
     if (sample) timings.push(elapsed);

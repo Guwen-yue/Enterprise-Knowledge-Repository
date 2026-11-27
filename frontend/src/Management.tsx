@@ -24,7 +24,6 @@ import {
   dateTime,
   permissionLabels,
   roleNames,
-  strategies,
 } from "./ui";
 export function Members({
   bootstrap,
@@ -424,21 +423,26 @@ export function WorkspaceSettings({
             <h2>默认检索</h2>
           </div>
           <div className="form-stack">
-            <label>
-              默认策略
-              <select
-                value={settings.strategy}
-                onChange={(e) =>
-                  setSettings({ ...settings, strategy: e.target.value })
-                }
-              >
-                {strategies.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Toggle
+              checked={settings.channels.vector}
+              onChange={(vector) => setSettings({ ...settings, channels: { ...settings.channels, vector } })}
+              label="语义召回"
+              description="按含义检索文档片段"
+              disabled={settings.channels.vector && !settings.channels.keyword}
+            />
+            <Toggle
+              checked={settings.channels.keyword}
+              onChange={(keyword) => setSettings({ ...settings, channels: { ...settings.channels, keyword } })}
+              label="关键词召回"
+              description="按关键词匹配文档片段"
+              disabled={settings.channels.keyword && !settings.channels.vector}
+            />
+            <Toggle
+              checked={settings.deepSearch}
+              onChange={(deepSearch) => setSettings({ ...settings, deepSearch })}
+              label="默认启用深度检索"
+              description="证据不足时尝试补充一次检索"
+            />
             <label>
               返回片段数
               <input
@@ -552,14 +556,14 @@ export function WorkspaceSettings({
             <h2>外部服务</h2>
           </div>
           <Toggle
-            checked={settings.webEnabled}
+            checked={settings.webMode === "auto"}
             onChange={(value) =>
-              setSettings({ ...settings, webEnabled: value })
+              setSettings({ ...settings, webMode: value ? "auto" : "off" })
             }
             label="联网补充"
             description={
               bootstrap.capabilities.web
-                ? "仅当选择联网策略且知识不足时，向搜索服务发送问题。"
+                ? "知识库证据不足时自动联网。"
                 : "请先在后端配置 BOCHA_API_KEY"
             }
             disabled={!bootstrap.capabilities.web}

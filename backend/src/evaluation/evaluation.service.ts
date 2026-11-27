@@ -9,7 +9,7 @@ import { ConversationService } from '../conversation/conversation.service';
 import { IdService } from '../common/id.service';
 import { RoleCode } from '../common/constants/roles';
 import { RagService } from '../rag/rag.service';
-import type { RetrievedSource } from '../rag/rag.types';
+import type { RetrievedSource, RetrievalOptions } from '../rag/rag.types';
 import { AuditService } from '../system/audit.service';
 import { SettingsService } from '../system/settings.service';
 import { UserService } from '../user/user.service';
@@ -104,7 +104,9 @@ export class EvaluationService implements OnApplicationBootstrap {
   private async predict(run: EvaluationRunEntity, question: string) {
     const started = Date.now();
     const user = await this.authorizedUser(run);
-    const prepared = await this.rag.prepareAnswer(user, question, { strategy: run.strategy });
+    const options: RetrievalOptions = run.strategy === 'semantic' ? { channels: { vector: true, keyword: false } }
+      : run.strategy === 'multihop' ? { deepSearch: true } : {};
+    const prepared = await this.rag.prepareAnswer(user, question, options);
     let answer = '';
     for await (const token of this.rag.generate(prepared, new AbortController().signal)) answer += token;
     await this.checkSources(run, prepared.sources);
