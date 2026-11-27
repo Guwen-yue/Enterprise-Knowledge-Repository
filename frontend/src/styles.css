@@ -20,6 +20,8 @@
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 
 .settings-web-mode { margin: 16px 20px; padding: 0; border: 0; min-width: 0; }
+.settings-retrieval-toggles { display: flex; flex-direction: column; gap: 19px; width: min(100%, 360px); }
+.settings-retrieval-toggles .toggle-row { width: 100%; }
 .settings-web-mode legend { font-weight: 600; margin-bottom: 8px; }
 .settings-web-mode .form-note { margin: 8px 0 0; }
 .settings-web-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px; border: 1px solid #d9e1d0; border-radius: 8px; }

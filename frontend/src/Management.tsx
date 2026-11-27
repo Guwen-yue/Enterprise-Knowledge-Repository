@@ -429,26 +429,28 @@ export function WorkspaceSettings({
             <h2>默认检索</h2>
           </div>
           <div className="form-stack">
-            <Toggle
-              checked={settings.channels.vector}
-              onChange={(vector) => setSettings({ ...settings, channels: { ...settings.channels, vector } })}
-              label="语义召回"
-              description="按含义检索文档片段"
-              disabled={settings.channels.vector && !settings.channels.keyword}
-            />
-            <Toggle
-              checked={settings.channels.keyword}
-              onChange={(keyword) => setSettings({ ...settings, channels: { ...settings.channels, keyword } })}
-              label="关键词召回"
-              description="按关键词匹配文档片段"
-              disabled={settings.channels.keyword && !settings.channels.vector}
-            />
-            <Toggle
-              checked={settings.deepSearch}
-              onChange={(deepSearch) => setSettings({ ...settings, deepSearch })}
-              label="默认启用深度检索"
-              description="证据不足时尝试补充一次检索"
-            />
+            <div className="settings-retrieval-toggles">
+              <Toggle
+                checked={settings.channels.vector}
+                onChange={(vector) => setSettings({ ...settings, channels: { ...settings.channels, vector } })}
+                label="语义召回"
+                description="按含义检索文档片段"
+                disabled={settings.channels.vector && !settings.channels.keyword}
+              />
+              <Toggle
+                checked={settings.channels.keyword}
+                onChange={(keyword) => setSettings({ ...settings, channels: { ...settings.channels, keyword } })}
+                label="关键词召回"
+                description="按关键词匹配文档片段"
+                disabled={settings.channels.keyword && !settings.channels.vector}
+              />
+              <Toggle
+                checked={settings.deepSearch}
+                onChange={(deepSearch) => setSettings({ ...settings, deepSearch })}
+                label="默认启用深度检索"
+                description="证据不足时尝试补充一次检索"
+              />
+            </div>
             <label>
               返回片段数
               <input
