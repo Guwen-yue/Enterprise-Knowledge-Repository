@@ -9,7 +9,7 @@ import { UserService } from '../user/user.service';
 import { AiMessageEntity } from '../conversation/entities/ai-message.entity';
 import type { RetrievedSource } from '../rag/rag.types';
 import { AnswerCheckEntity } from './entities/answer-check.entity';
-import { groundednessMessages } from './evaluation-judges';
+import { groundednessMessages, validateJudge } from './evaluation-judges';
 
 interface AnswerCheckInput {
   userId: string;
@@ -66,10 +66,7 @@ export class AnswerCheckService implements OnModuleDestroy {
     try {
       await this.authorized(input);
       const result = await this.ai.completeJson<{ score: number; reason: string }>(
-        groundednessMessages(input.question, input.answer, input.sources), { maxTokens: 450 });
-      if (typeof result.score !== 'number' || !Number.isFinite(result.score) || result.score < 0 || result.score > 1) {
-        throw new Error('Invalid groundedness score');
-      }
+        groundednessMessages(input.question, input.answer, input.sources), { maxTokens: 450, validate: validateJudge });
       await this.authorized(input);
       score = result.score; reason = String(result.reason || '').slice(0, 1000);
     } catch {

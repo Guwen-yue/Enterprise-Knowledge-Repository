@@ -23,3 +23,10 @@ export function localJudges(question: string, answer: string, reference: string,
     relevance: { score: sources.length ? sources.reduce((sum, s) => sum + overlap(question, s.content), 0) / sources.length : 0, reason: '问题词项在召回片段中的覆盖率，仅作检索诊断' },
   };
 }
+
+export function validateJudge(value: unknown): { score: number; reason: string } {
+  const result = value as { score?: unknown; reason?: unknown } | null;
+  if (typeof result?.score !== 'number' || !Number.isFinite(result.score) || result.score < 0 || result.score > 1
+    || typeof result.reason !== 'string') throw new Error('评估模型返回无效结果');
+  return { score: result.score, reason: result.reason };
+}

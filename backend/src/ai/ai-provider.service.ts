@@ -3,6 +3,30 @@ import { ConfigService } from '@nestjs/config';
 import { getCurrentRunTree, traceable } from 'langsmith/traceable';
 import type { ChatMessage, RetrievedSource } from '../rag/rag.types';
 
+export class ModelOutputTruncatedException extends BadGatewayException {
+  constructor() { super('模型输出被截断，请提高 maxTokens'); }
+}
+
+function extractJson(text: string): string {
+  const start = text.search(/[\[{]/);
+  if (start < 0) throw new Error('模型未返回 JSON');
+  const closing: string[] = [];
+  let quoted = false;
+  for (let i = start; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (char.charCodeAt(0) === 92) i++;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') closing.push(char === '{' ? '}' : ']');
+    else if (char === '}' || char === ']') {
+      if (closing.pop() !== char) break;
+      if (!closing.length) return text.slice(start, i + 1);
+    }
+  }
+  throw new Error('模型返回的 JSON 不完整');
+}
+
 @Injectable()
 export class AiProviderService {
   constructor(private readonly config: ConfigService) {
@@ -69,24 +93,42 @@ export class AiProviderService {
   async complete(
     messages: ChatMessage[],
     options: { json?: boolean; maxTokens?: number; signal?: AbortSignal } = {},
-  ): Promise<string> {
+  ): Promise<{ content: string; truncated: boolean }> {
     if (!this.enabled) throw new ConflictException('尚未配置模型 API Key');
-    const result = await this.request<{ choices: { message: { content: string } }[]; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>(
+    const result = await this.request<{ choices: { message: { content: string }; finish_reason?: string | null }[]; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>(
       this.baseUrl + '/chat/completions', {
         model: this.model, messages, temperature: 0.1, max_tokens: options.maxTokens || 1800,
         ...(options.json ? { response_format: { type: 'json_object' } } : {}),
       }, this.headers(), options.signal,
     );
     this.recordUsage(result.usage);
-    const content = result.choices?.[0]?.message?.content;
+    const choice = result.choices?.[0];
+    const content = choice?.message?.content;
+    if (choice?.finish_reason === 'length') return { content: content ?? '', truncated: true };
     if (typeof content !== 'string') throw new BadGatewayException('模型未返回有效回答');
-    return content;
+    return { content, truncated: false };
   }
 
-  async completeJson<T>(messages: ChatMessage[], options: { maxTokens?: number; signal?: AbortSignal } = {}): Promise<T> {
-    const text = await this.complete(messages, { ...options, json: true });
-    try { return JSON.parse(text.trim().replace(/^\x60{3}(?:json)?\s*/, '').replace(/\s*\x60{3}$/, '')) as T; }
-    catch { throw new BadGatewayException('模型未返回有效结构化数据'); }
+  async completeJson<T>(messages: ChatMessage[], options: { maxTokens?: number; signal?: AbortSignal; validate?: (value: unknown) => T } = {}): Promise<T> {
+    const { validate, ...completionOptions } = options;
+    const first = await this.complete(messages, { ...completionOptions, json: true });
+    const parse = ({ content, truncated }: typeof first) => {
+      if (truncated) throw new ModelOutputTruncatedException();
+      try {
+        const value: unknown = JSON.parse(extractJson(content));
+        return { value: validate ? validate(value) : value as T };
+      } catch { return undefined; }
+    };
+    const parsed = parse(first);
+    if (parsed) return parsed.value;
+    const repaired = await this.complete([
+      ...messages,
+      { role: 'assistant', content: first.content.slice(0, 2000) },
+      { role: 'user', content: '上面的输出不是合法 JSON 或字段不符合要求。只输出 JSON，不要任何解释、不要代码块围栏。' },
+    ], { ...completionOptions, json: true });
+    const second = parse(repaired);
+    if (!second) throw new BadGatewayException('模型未返回有效结构化数据');
+    return second.value;
   }
 
   async embed(texts: string[], signal?: AbortSignal) {
