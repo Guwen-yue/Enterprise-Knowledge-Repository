@@ -1,12 +1,14 @@
-# 企业知识库 RAG 重构提示词
+# 企业知识库 RAG 修复提示词
 
-整份贴给编码 AI。按 P0 → P1 → P2 顺序执行，每批一个 commit，跑完测试再进下一批。
+整份贴给编码 AI。本轮只做 6 件事，按 F1 → F6 顺序执行，每批一个 commit。
+
+**覆盖说明**：上一版（编排重构 P0/P1）已落地，本文件替换其内容。已完成的不要重做：Send 并行召回、recall 子图、grade_docs/refine、web 第三路融合、checkpointer、LangSmith tracing。
 
 ## 项目与栈
 
 - 仓库 `D:/all_code/demos/企业级知识库`
-- 后端 NestJS 11 + TypeORM + PostgreSQL 16（pgvector 镜像）+ MongoDB 7，端口 3100
-- 前端 React 19 + Vite 7
+- 后端 NestJS 11 + TypeORM + PostgreSQL 16（pgvector）+ MongoDB 7，端口 3100
+- 前端 React 19 + Vite 7，无 Router、无状态库、手写 CSS
 - 编排 `@langchain/langgraph` 1.7，全仓仅此一处 LangChain 依赖，模型调用是原生 fetch
 - 模型 DashScope 兼容端点（`qwen-plus` / `text-embedding-v3` / `qwen3-rerank`），联网用博查
 
@@ -14,235 +16,479 @@
 
 | 文件 | 职责 |
 |---|---|
-| `backend/src/rag/rag.service.ts` | 图定义与 7 个节点 |
+| `backend/src/rag/rag.service.ts` | 图定义与全部节点 |
+| `backend/src/rag/rag.types.ts` | RagState / RetrievedSource |
 | `backend/src/rag/retrieval-ranking.ts` | 手写 BM25 + RRF |
-| `backend/src/knowledge/knowledge.service.ts` | searchEmbeddings / splitDocument |
-| `backend/src/ai/ai-provider.service.ts` | embed / rerank / completeJson / webSearch |
-| `backend/src/ai/external-index.service.ts` | ES / Milvus 可选索引 |
-| `backend/src/system/settings.service.ts` | 检索参数默认值 |
+| `backend/src/rag/dto/search.dto.ts` | RetrievalOptionsDto |
+| `backend/src/system/settings.service.ts` | WorkspaceSettings 与默认值 |
+| `backend/src/ai/ai-provider.service.ts` | completeJson / webSearch / retrievalBackend |
+| `backend/src/ai/external-index.service.ts` | ES 索引（现为兼容空实现） |
+| `backend/src/evaluation/evaluation.service.ts` | 按 strategy 跑评估 |
+| `frontend/src/Chat.tsx` | 对话页与输入区控件 |
+| `frontend/src/ui.tsx` | `strategies` 常量（仅评估页仍在用） |
+| `frontend/src/api.ts` | Settings 类型 |
+| `backend/docker-compose.yml` | postgres / mongodb / 待补 elasticsearch |
 
 ## 已核实现状
 
-不要重新调研，直接按此改：
+不要重新调研，按此改：
 
-1. 状态 `{ direct, index, shouldSearchWeb, continueRetrieval }` 四个字段全是控制位，没有一个承载数据；`queries` / `lists` / `selected` 全在闭包里
-2. `retrieve` 返回 `index + 1` 驱动下一轮，`plan` 判断 `index >= queries.length` 退出——这是把 for 循环画成了节点
-3. `compile()` 写在 `retrieve()` 方法内部，每次对话重建一张图
-4. `retrieve` 一个节点串行做四件事：BM25 → embed → pgvector → 外部索引
-5. 4 条 query 在外层 for 里串行，每条各调一次 embed
-6. `searchEmbeddings` 是 `ORDER BY embedding_vector <=> $3 LIMIT 30`，库里没有任何 hnsw/ivfflat 索引
-7. `keywordRanking(query, sources)` 每次对全部授权片段重新分词打分
-8. `RETRIEVAL_BACKEND` 默认 `local`；ES 启用时只做 `_bulk` 写入，从不创建 mapping，中文落到 standard analyzer
-9. web 结果在重排之后 `selected.push(...found)`，score = 0，不参与 RRF
-10. LangSmith 只接了 Datasets & Experiments，没有 tracing
+1. `WorkspaceSettings.strategy` 是单值枚举 `hybrid | semantic | router | multihop | web`，默认 `hybrid`；`rag.service.ts` 构造函数里按五个值各编译一张图，存进 `Map`
+2. 五张图的差异极小，全部是 hybrid 骨架的变体：`semantic` 只差 `recallOne` 里一个 if（`rag.service.ts:122-124`）；`router` 多 `route` + `answer_direct`（346-351）；`multihop` 多 `plan_next` 回边（352-356）；`web` 把 `recall → grade` 换成 `recall → assess`（357-362）
+3. `isDirect()` 被 `strategy === 'router'` 卡住（367 行），默认 hybrid 下不生效，且正则要求完全匹配。默认配置下问「你好」会走完整检索、被判全无关、最后返回「知识库中没有相关信息」
+4. `webEnabled` 是 boolean 全局开关，默认 false；`exhausted()`（206 行）在「改写一次仍全无关」后触发联网，即联网是失败兜底
+5. `execute` 构造 settings 时只覆盖 `strategy/topK/rerank/queryExpansion` 四个字段（374-376），`webEnabled` 不从 `options` 读
+6. `RetrievalOptionsDto` 无 `webEnabled` 字段，而 `app.module.ts:46` 是 `forbidNonWhitelisted: true`，多传即 400
+7. `generateNode` 拼 context 只用 `title + content`（313 行），不读 `source.source`，模型无法区分内部片段与网络来源
+8. `completeJson` 只做 `JSON.parse(剥围栏)`（86-90 行），无 schema 校验、无截断检测、无重试；调用方各自手动校验
+9. `retrievalBackend` 硬编码 `'local' as const`（`ai-provider.service.ts:38`），ES/Milvus 分支已删；`external-index.service.ts` 只剩空实现
+10. `.local/original-elasticsearch/` 有装好 IK 8.17.0 的 Dockerfile 与本地 zip，但 **`.local/` 在 `.gitignore` 第 2 行**，未被版本控制，且旧 compose 用 `image:` 而非 `build:`，该 Dockerfile 从未生效
+11. `fuse` 里 `.slice(0, 10)` 与 `fuseCandidates` 的 `(channel, id)` 去重**本轮不动**
+12. `SparseIndex` 是进程内单例，启动时串行全量重建（`knowledge.service.ts:67`）
+
+## 本轮明确不做
+
+以下三项已有结论，留待单独研究，**不要顺手改**：
+
+- 状态装载全量语料（单快照 5.6MB，`sources` 2.75MB + `candidates` 2.97MB）
+- `topK > 10` 被 `fuse` 的 `.slice(0, 10)` 截断
+- `fuseCandidates` 按 `(channel, id)` 去重导致多 query 共识只计一次
 
 ---
 
-## P0-0 编排重构（最高优先级）
+## F1 撤掉五个策略，合并成一张图
 
-原 P0 里的「拆 retrieve」「图只编译一次」都并入本条，不要重复实现。
+### F1-1 一张图 + 三个正交开关
 
-分批落地，每批单独提交、单独跑通：
-
-1. `0.1 + 0.2` —— 必须同批，状态和 Send 拆开做编译不过
-2. `0.3 + 0.4` —— 有 `buildGraph` 才谈得上按策略缓存编译结果
-3. `0.5` —— 纯调整，行为不变
-4. `0.6` —— 与 P1 一起补节点，不要单独改拓扑
-
-### 0.1 状态从控制标志改为数据
+**不要按开关装配多张图。** 图在启动时编译一次，开关在请求时才能确定。所有开关走 state，用条件边控制路径：
 
 ```ts
-const state = Annotation.Root({
-  question: Annotation<string>,
-  queries: Annotation<string[]>({ reducer: (_a, b) => b, default: () => [] }),
-  candidates: Annotation<RetrievedSource[]>({ reducer: (a, b) => [...a, ...b], default: () => [] }),
-  selected: Annotation<RetrievedSource[]>({ reducer: (_a, b) => b, default: () => [] }),
-  attempts: Annotation<{ rewrite: number; web: number; regen: number }>,
-  answer: Annotation<string>,
+// 构造函数：只编译一张
+this.graph = this.buildGraph();
+
+// 图内按 state 决定路径，不重建图
+.addConditionalEdges('recall', (s) =>
+  s.settings.deepSearch && s.attempts.hop === 0 ? 'plan_next' : 'grade')
+.addConditionalEdges('plan_next', (s) => s.decision === 'recall' ? 'recall' : 'grade')
+```
+
+`WorkspaceSettings` 改为：
+
+```ts
+export interface WorkspaceSettings {
+  topK: number;
+  rerank: boolean;
+  queryExpansion: boolean;
+  channels: { vector: boolean; keyword: boolean }; // 至少一个为 true
+  deepSearch: boolean;                             // 替代 multihop 策略
+  webMode: 'off' | 'manual' | 'auto';              // 替代 webEnabled
+  langsmithEnabled: boolean;
+}
+```
+
+默认值：`topK: 5, rerank: true, queryExpansion: true, channels: { vector: true, keyword: true }, deepSearch: false, webMode: 'off', langsmithEnabled: false`。
+
+删除 `strategy` 字段本身。`channels` 需要 `SettingsService.get()` 里做兼容：读到旧的 `strategy` 记录时映射成开关（`semantic` → `{vector:true,keyword:false}`，其余 → 全开），`webEnabled: true` → `webMode: 'auto'`，然后丢弃旧 key。
+
+`recallOne` 按通道开关执行（替换 `rag.service.ts:122-124`）：
+
+```ts
+const wantVector = s.settings.channels.vector && Boolean(s.vector);
+const wantKeyword = s.settings.channels.keyword;
+// two-way: 两路都跑；single: 只跑启用那一路
+// 关键：启用向量但向量为空时，必须回退关键字并 push warning，不能静默返回空
+```
+
+**至少开一个通道**：`channels` 两者都为 false 时在 `SettingsService.save()` 抛 `BadRequestException('至少启用一路召回通道')`。
+
+### F1-2 图外 gate 判断寒暄
+
+`route` 节点从图里彻底删除，`answer_direct` 节点一并删除。寒暄判定改为 `execute()` 里图外先跑：
+
+```ts
+private isSmallTalk(question: string) {
+  return /^(你好|您好|嗨|hi|hello|在吗|你是谁|你叫什么|介绍一下你自己|你能做什么|你能干什么|介绍一下你)[\s!！。.,，?？]*$/i
+    .test(question.trim());
+}
+```
+
+命中直接返回，不进图。**边界只到寒暄和自我介绍**：问候、自我认知、能力询问。通用知识问题（「什么是 RAG」「写个快排」「今天天气」）一律不在此列，必须走检索。
+
+删除 `route()` 方法与 `isDirect()` 方法，`execute` 里改用 `isSmallTalk`。
+
+### F1-3 DTO 与前端
+
+- `RetrievalOptionsDto`：删 `strategy`，加 `channels`（`@IsOptional() @ValidateNested()`）、`deepSearch`（`@IsBoolean()`）、`webMode`（`@IsIn(['off','manual','auto'])`）。`SettingsDto` 里删掉 `webEnabled`
+- `RetrievalOptions extends Partial<WorkspaceSettings>` 自动带上新字段；`execute` 里补全覆盖：
+
+```ts
+const settings = { ...defaults, ...options, channels: { ...defaults.channels, ...options.channels } };
+```
+
+不要逐字段列，直接展开 `options`，否则又会漏掉新字段。
+
+- `evaluation`：`evaluation-run.entity` 的 `strategy` 列保留（历史数据不动），但在 `evaluation.service.ts:108` 调用前映射：
+
+```ts
+const options = run.strategy === 'semantic' ? { channels: { vector: true, keyword: false } }
+  : run.strategy === 'multihop' ? { deepSearch: true }
+  : {};
+const prepared = await this.rag.prepareAnswer(user, question, options);
+```
+
+`experimentPrefix` 继续用 `run.strategy`，便于历史对比。
+
+- `frontend/src/ui.tsx` 的 `strategies` 常量**保留**（评估页 `Experiments.tsx` 仍在用），但 `Chat.tsx` 不再 import 它
+
+## F2 联网三态
+
+`webMode` 三值语义：
+
+| 值 | 行为 |
+|---|---|
+| `off` | 永不联网，证据耗尽直接 `give_up` |
+| `manual` | 只在本次请求显式要求时联网 |
+| `auto` | 证据耗尽时自动联网（等价于现在的 `webEnabled: true`） |
+
+### F2-1 请求级开关
+
+`RetrievalOptionsDto` 加可选 `webSearch?: boolean`（本次请求是否允许联网）。`execute` 把它写进 state：
+
+```ts
+webRequested: Annotation<boolean>({ default: () => false })
+```
+
+`exhausted()` 改为：
+
+```ts
+private exhausted(s: RagState) {
+  const allowed = s.settings.webMode === 'auto' || (s.settings.webMode === 'manual' && s.webRequested);
+  return allowed && this.ai.webConfigured && s.attempts.web === 0 ? 'web_search' : 'give_up';
+}
+```
+
+`assess()` 节点随 `web` 策略一起删除，`grade_web` / `fuse_web` / `rerank_web` 保留。
+
+### F2-2 来源标注（必须做，否则联网等于污染溯源）
+
+`generateNode` 拼 context 时带来源类型：
+
+```ts
+const label = source.source === 'web' ? '网络' : '内部';
+const context = selected.map((source, position) =>
+  `[${position + 1}|${label}] ${source.title}${source.url ? ' — ' + source.url : ''}\n${source.content}`
+).join('\n\n---\n\n');
+```
+
+system prompt 追加一句：
+
+> 方括号内的「内部」表示公司受控文档，「网络」表示公开网页。引用网络来源时，句末额外标注（网络来源，请核实）。
+
+回答正文的开头前缀由 `execute` 判断：`selected.some(s => s.source === 'web')` 为真时，返回给前端的 `warnings` 里加一条 `本次回答包含公开网络来源`，前端已有 warning 展示，不新增组件。
+
+### F2-3 设置页
+
+`Management.tsx` 的「联网补充」`Toggle` 换成三选一分段控件，值为 `webMode`。文案：
+
+- `off` — 只使用知识库内文档
+- `manual` — 每次提问由用户决定是否联网
+- `auto` — 知识库证据不足时自动联网
+
+## F3 直答边界与兜底话术
+
+### F3-1 三档话术
+
+抽成常量放在 `rag.types.ts` 或新建 `rag.rag-messages.ts`：
+
+```ts
+export const RAG_MESSAGES = {
+  noEvidence: '知识库中没有找到与该问题相关的内容。可以换个说法，或确认相关文档是否已上传。',
+  noDocuments: '当前知识库暂无相关文档。',
+  outOfScope: '我只回答公司知识相关的问题。',
+} as const;
+```
+
+- `give_up`：`sources.length === 0` 且有候选被拒 → `noEvidence`；连候选都没有 → `noDocuments`
+- `generateNode` 在 `selected.length === 0` 时同样用常量，不要重复硬编码字符串
+- `outOfScope` 只在图外 gate 判定为「明显非知识问题」时用，**本轮不实现意图分类的 outOfScope 分支**，常量留着备用
+
+### F3-2 寒暄直答的提示词
+
+`isSmallTalk` 命中后，`prepareAnswer` 里替换成：
+
+```ts
+result.messages = [
+  { role: 'system', content: '你是知序企业知识助手。用一句话回应，然后说明你可以查询公司内部文档并附引用回答。不臆测企业事实。' },
+  { role: 'user', content: question },
+];
+```
+
+不要用「只回答通用问题」这种说法，它会让模型自己扩展边界。
+
+## F4 结构化输出加固
+
+`ai-provider.service.ts:86-90` 的 `completeJson` 三处问题：脆弱的围栏正则、无截断检测、失败无重试。
+
+### F4-1 提取改稳健
+
+```ts
+function extractJson(text: string): string {
+  const cleaned = text.replace(/^\uFEFF/, '').trim();
+  const start = cleaned.search(/[{[]/);
+  if (start < 0) throw new BadGatewayException('模型未返回 JSON');
+  const end = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'));
+  if (end <= start) throw new BadGatewayException('模型返回的 JSON 不完整');
+  return cleaned.slice(start, end + 1);
+}
+```
+
+不要再用「剥开头结尾三反引号」的正则，模型常在 JSON 后附解释文字。
+
+### F4-2 检测截断并区分错误类型
+
+`complete()` 当前只返回 `content`，丢掉 `finish_reason`。改成返回 `{ content, truncated }`，`completeJson` 里：
+
+```ts
+if (truncated) throw new BadGatewayException('模型输出被截断，请提高 maxTokens');
+```
+
+这条最重要：现在被截断的 JSON 会被当成「模型不可用」，导致 `gradeDocs` 静默降级到 `mode: 'extract'`，把不相关片段当原文输出。
+
+### F4-3 一次修复重试
+
+```ts
+async completeJson<T>(messages, options & { validate?: (value: unknown) => T } = {}): Promise<T> {
+  const first = await this.complete(messages, { ...options, json: true });
+  const parsed = this.tryParse(first);           // 失败返回 null，不抛
+  if (parsed !== null) {
+    if (!options.validate) return parsed as T;
+    try { return options.validate(parsed); } catch { /* 落到重试 */ }
+  }
+  const repaired = await this.complete([
+    ...messages,
+    { role: 'assistant', content: first.content.slice(0, 2000) },
+    { role: 'user', content: '上面的输出不是合法 JSON 或字段不符合要求。只输出 JSON，不要任何解释、不要代码块围栏。' },
+  ], { ...options, json: true });
+  const second = this.tryParse(repaired);
+  const value = second !== null && options.validate ? options.validate(second) : second;
+  if (value === null) throw new BadGatewayException('模型未返回有效结构化数据');
+  return value as T;
+}
+```
+
+只重试一次，重试也失败才抛。
+
+### F4-4 调用点补运行时校验
+
+每个 `completeJson` 调用都传 `validate`，不要用 `as T` 直接吃。以 `planQuery` 为例：
+
+```ts
+const result = await this.ai.completeJson<{ queries: string[] }>(msgs, {
+  maxTokens: 550, signal: config.signal,
+  validate: (value) => {
+    const queries = (value as { queries?: unknown })?.queries;
+    if (!Array.isArray(queries) || !queries.every((q) => typeof q === 'string')) {
+      throw new Error('queries 必须是字符串数组');
+    }
+    return { queries: queries as string[] };
+  },
 });
 ```
 
-删除 `index` / `direct` / `shouldSearchWeb` / `continueRetrieval`，同时删除闭包里的 `lists`、`selected`、`queries`、`vector`、`semanticAvailable`。节点只能读写 state。
+需要补校验的调用点：`planQuery`、`route`（本删除）、`prepareAnswer` 的追问补全、`planNext`、`gradeDocs`（键值必须是三选一）、`gradeWeb`（键值必须是 relevant/irrelevant）、`rewriteQuery`。
 
-### 0.2 用 Send 做动态并行，替换 for 回边
+`gradeDocs` 现有的事后检查（`sources.some(source => !['relevant','partial','irrelevant'].includes(...))` 后 throw）可以并入 `validate`，逻辑不变。
 
-一条 query 一个分支：
+## F5 ES 作为可切换的第二路
+
+### F5-1 前置：把镜像配方移出版本控制盲区
+
+`.local/` 在 `.gitignore` 第 2 行，clone 后不存在。新建 `backend/docker/elasticsearch/`，放 `Dockerfile`：
+
+```dockerfile
+FROM elasticsearch:8.17.0
+# 优先用 IK 官方国内镜像源，容器内直连 GitHub 会 Connection refused
+RUN bin/elasticsearch-plugin install --batch \
+    https://get.infini.cloud/elasticsearch/analysis-ik/8.17.0
+```
+
+如果构建时该地址不可用，回退到本地 zip 方案：把 `elasticsearch-analysis-ik-8.17.0.zip` 放进同目录（4.6MB，接受进 git），改成 `COPY ... /tmp/ik.zip` + `install --batch file:///tmp/ik.zip`。二选一，不要两套并存。
+
+### F5-2 compose
+
+```yaml
+  elasticsearch:
+    profiles: ["search"]
+    build: ./docker/elasticsearch          # 必须是 build，不是 image
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xmx512m -Xms512m"
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - enterprise-elasticsearch:/usr/share/elasticsearch/data
+```
+
+`profiles: ["search"]` 保留：默认 `docker compose up -d postgres mongodb` 不受影响，只有显式 `--profile search` 才起 ES。
+
+### F5-3 mapping 必须显式创建（这是旧版失败的根本原因）
+
+旧实现只做 `_bulk` 从不建索引，中文落到 standard analyzer 按单字切，`title^2` 和 `best_fields` 全部失效。抄 agentic-rag 的 `seed-data.mjs:136-146` 并扩展企业字段：
+
+```json
+{
+  "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+  "mappings": {
+    "properties": {
+      "title":       { "type": "text", "analyzer": "ik_max_word", "search_analyzer": "ik_smart" },
+      "content":     { "type": "text", "analyzer": "ik_max_word", "search_analyzer": "ik_smart" },
+      "documentId":  { "type": "keyword" },
+      "spaceId":     { "type": "keyword" },
+      "teamId":      { "type": "keyword" },
+      "accessRoles": { "type": "keyword" },
+      "isPublic":    { "type": "boolean" },
+      "position":    { "type": "integer" }
+    }
+  }
+}
+```
+
+写入用 `ik_max_word`（细粒度、最大化召回），查询用 `ik_smart`（粗粒度、降噪）。这是中文检索的标准配法，不要改。
+
+新增 `backend/src/ai/es-index.init.ts`，`OnModuleInit` 里 `indices.exists` → 不存在则 `create` with 上述 mapping。**不要**每次启动 delete + create（agentic 那版是全量重建，不适合企业库）。
+
+### F5-4 ACL 从 ids 换成 terms（这是能用的关键）
+
+旧实现的 `filter: [{ ids: { values: allowedIds } }]` 在 >10000 时抛 409，这是 ES 被删的直接原因。改成字段过滤，`canRead`（`knowledge.service.ts:105-111`）可以完整表达：
 
 ```ts
-.addConditionalEdges('plan_query', (s) =>
-  s.queries.map((q) => new Send('recall_one', { query: q })))
-.addEdge('recall_one', 'fuse')
+private aclFilter(user: AuthUser) {
+  if (user.roles?.includes(RoleCode.ADMIN)) return [];
+  return [{
+    bool: {
+      filter: [
+        { bool: { should: [
+            { term: { isPublic: true } },
+            { terms: { accessRoles: user.roles } },
+          ], minimum_should_match: 1 } },
+        { bool: { should: [
+            { bool: { must_not: { exists: { field: 'teamId' } } } },
+            { terms: { teamId: user.teamIds } },
+          ], minimum_should_match: 1 } },
+      ],
+    },
+  }];
+}
 ```
 
-- `recall_one` 内部只处理一条 query（dense + sparse 并发），结果用 `candidates` 的 concat reducer 汇聚
-- 不需要 index 游标，也不需要回边
-- embed 改成 `ai.embed(queries)` 一次批量，不要每条 query 调一次
-- 只有 multihop 的「边查边补」保留回边，用 `attempts.hop` 计数，不用位置判断
-- 现在 `plan` 里 `index < 2` 就不调 LLM（前两轮无条件继续），这个策略要显式注释，别藏在条件里
+`teamId` 为空表示全公司可见，对应 `canRead` 里的 `!document.teamId`。
 
-### 0.3 按策略编译不同的图
-
-一张图覆盖 5 种策略，导致 hybrid 下 `route`、`assess` 纯空转。改成工厂函数 `buildGraph(strategy)` 只装配该策略需要的节点。
-
-**`route` 从图里彻底拿掉**：闲聊判定是纯函数（规则 + 至多一次 100 token 的 LLM 调用），图外先跑，命中直接返回，不进图。这样 router 策略的图与 hybrid 完全相同，差别只在图外这一步——图里不再有任何「可能空转」的节点。
-
-| 策略 | 装配 | 与公共主干（0.6）的差异 |
-|---|---|---|
-| semantic | 主干 | 只跑 dense 通道 |
-| hybrid | 主干 | dense + sparse |
-| router | 主干 | 图外先分类，命中闲聊直接返回 |
-| multihop | 主干 + `plan_next` | 增加 hop 回边，`attempts.hop ≤ 8` |
-| web | 主干 + `plan_next` + `grade_web` | 增加 `assess` 强制联网判定 |
-
-公共段抽成子图 `recallSubgraph`（`plan_query` + `recall_one` + `fuse`）与 `gradeSubgraph`（`grade_docs` + `refine`），被多条路径复用。
-
-完成标志：hybrid 的 trace 里只有 `plan_query / recall_one ×N / fuse / rerank / generate`，没有 `route` / `assess` / `plan`。
-
-### 0.4 图只编译一次 + checkpointer
-
-`buildGraph(strategy)` 在构造函数里对 5 种策略各编译一次，存 `Map<strategy, CompiledGraph>`；请求进来按 `settings.strategy` 取，不要每次对话重建。节点不再捕获请求级变量，改从 `RunnableConfig` 取 `signal`。
+查询体：
 
 ```ts
-compile({ checkpointer: new MemorySaver() })
-invoke(state, { configurable: { thread_id: conversationId }, signal })
+{
+  size: 30,
+  query: { bool: {
+    must: [{ multi_match: {
+      query, fields: ['title^2', 'content'],
+      type: 'best_fields', analyzer: 'ik_smart',
+    }}],
+    filter: this.aclFilter(user),
+  }},
+}
 ```
 
-收益：流式断开可恢复、多跳中间证据不丢、后续可加 `interrupt()` 做人工确认。单实例用 `MemorySaver`，多实例再换 `PostgresSaver`。
+注意 `multi_match` 的 `fields` 只能是 mapping 里存在的字段。agentic-rag 那版写了 `['note_title^2', 'note_body', 'title', 'content']`，后两个字段不存在，ES 会静默忽略 —— 不要抄这个错误。
 
-### 0.5 fuse 不要重写（现状已正确）
+### F5-5 增量同步
 
-`retrieval-ranking.ts` 的 `fuseCandidates` 已经按 `(channel, id)` 去重取最小 rank，再累加 `1/(60+rank)`，`channels` 做并集——这就是标准 RRF，**不要改公式、不要重写这个函数**。
+`publish` 现在每次全量 upsert + `refresh=true`。改为：
 
-真正要动的只有两处：
+- 按 `documentId` 删除旧片段再写新的：`_delete_by_query` 或先 `search` 拿 chunkId 再 `_bulk` delete
+- 只在最后一次 `_bulk` 带 `refresh=wait_for`，中间批次不带
+- 文档编辑、删除、审核通过时各触发一次（`knowledge.service.ts` 里调用 `refreshSparseDocument` 的三处，各补一个 ES 同步）
 
-1. `mergeRanks(lists)` 一次请求里被调用 3 次（`retrieveQuery` 的多跳证据补全、`planNextStep`、`selectEvidence`），每次都重新融合全部候选。改成 `fuse` 节点算一次写进 state，后两处读 state。
-2. `keywordRanking` 里 `terms(source.title + ' ' + source.title + ' ' + source.content)` 用重复 title 做加权，这会抬高 `avgdl`、稀释 `b` 的作用。P1-1 换倒排表时改成显式 title 权重（title 命中分数 ×2），不要靠拼字符串。
+同步失败不能阻塞主流程，记 `warnings` 即可。
 
-### 0.6 目标拓扑（0.2 / 0.3 的展开，按此装配）
+### F5-6 开关与已知取舍
 
-```mermaid
-flowchart TD
-  S([START]) --> G{graphGate<br/>图外纯函数}
-  G -->|闲聊| AD[answer_direct] --> E([END])
-  G -->|知识库| PQ[plan_query<br/>改写 + 批量 embed]
-  PQ -->|Send × N| RO[recall_one<br/>dense ‖ sparse]
-  RO --> FU[fuse<br/>去重 + RRF]
-  FU --> RR[rerank<br/>失败保留融合序]
-  RR --> PN{plan_next<br/>多跳: 证据够吗}
-  PN -->|不够| RO
-  PN -->|够| GD{grade_docs<br/>一次判 top10}
-  GD -->|全 relevant| GEN[generate]
-  GD -->|有 partial| RF[refine 丢 irrelevant] --> GEN
-  GD -->|全 irrelevant| RW[rewrite_query] -->|attempts.rewrite ≤ 1| RO
-  RW -->|仍无关| WS[web_search]
-  WS --> GW{grade_web}
-  GW -->|够| FU
-  GW -->|不够| GU[give_up] --> E
-  GEN --> CA{check_answer<br/>异步}
-  CA -->|通过| E
-  CA -->|不忠实| RG[regenerate] -->|≤ 2 次| GEN
-  CA -->|缺事实| WS
+`ai-provider.service.ts:38` 改为读配置：
+
+```ts
+get retrievalBackend() { return this.config.get('RETRIEVAL_BACKEND', 'local') as 'local' | 'elasticsearch' | 'both'; }
 ```
 
-三个必须写死的细节，否则装配出来会打转：
+`recallOne` 在 `channels.keyword` 为真时：`local` 走 `SparseIndex`，`elasticsearch` / `both` 走 ES（`both` 则两路都跑，各自作为独立 channel 进 RRF）。`SparseIndex` **保留不动**，它是 `local` 模式的实现，也是 ES 不可用时的降级路径。
 
-1. **`GW → FU` 是 web 结果的唯一入口**，不是 `WS → GEN`。web 必须作为第三路 channel 进 RRF，才有排名；否则又会退化成「重排后追加、score=0」。为避免第二次经过 `GD`，`attempts.web ≥ 1` 时 `grade_docs` 直接放行不判。
-2. **`PN` 只在 multihop 装配**；`GD → RW` 的回边只在 `attempts.rewrite < 1` 时成立，第二次全无关直接转 `WS`，不要回到 `RW`。
-3. **Send 的 payload 只放该分支的 `query` 与预计算向量**，且节点内不要回写这两个 key，否则并发分支写同一 channel 会冲突。向量在 `plan_query` 里一次 `ai.embed(queries)` 批量算好。
+**必须在代码注释里写明的两个取舍**：
 
-改动落点：
+1. ES 的 BM25 统计是全索引的，`filter` 只影响返回结果不影响 IDF，理论上可通过分数反推无权语料的词频。现有 `SparseIndex.statistics(allowed)` 只统计授权集，这点比 ES 严谨。企业场景接受该泄漏，不做 `script_score` 自算 IDF。
+2. `both` 模式下同一片段可能出现两次（不同 channel），`fuseCandidates` 按 `(channel, id)` 去重会各算一次 RRF，这是预期行为，不是 bug
 
-| 现有 | 目标 |
-|---|---|
-| 闭包 `lists` / `selected` / `queries` / `vector` / `semanticAvailable` | 全部搬进 state，闭包只留 `settings`、`sources`、`allowed` 这类只读上下文 |
-| `index` + `retrieve` 返回 `index + 1` | 删除；改 `Send`，一条 query 一支 |
-| `plan`（`index >= queries.length` 退出） | 删除；仅 multihop 保留 `plan_next` |
-| `select`（RRF + 重排 + 截断） | 拆 `fuse` + `rerank` |
-| `route` 节点 | 图外 `classify()`，命中直接返回 |
-| `assess` 节点 | 仅 web 策略保留 |
-| `web` 节点（`selected.push`） | `web_search` → `grade_web` → `fuse` 第三路 |
-| `expand` 节点 | `plan_query`，增加批量 embed |
+### F5-7 显式失败
+
+ES 配置了但连不通时，不要让整个检索 500。`searchKeywords` 包 try/catch，失败降级到 `SparseIndex` 并 push `warnings: ['Elasticsearch 不可用，已降级为本地倒排']`。
+
+## F6 前端控件与样式
+
+`Chat.tsx` 的输入区改造：
+
+1. **删除策略下拉**（411-425 行的 `.select-pill`，含 `strategies.map`）。`import { strategies }` 一并删掉
+2. **保留知识库选择器**（394-409 行那个 `.select-pill`）
+3. **新增两个控件**，放在 `composer-options` 里、知识库选择器右侧：
+   - 联网开关：图标按钮（`Globe2` 或 `Sparkles`），仅当 `bootstrap.capabilities.web` 与 `settings.webMode !== 'off'` 时可用。点击后本次请求 `webSearch: true`，按钮进入激活态（实心底色 `#2e6043` + 白字）。点击后发一次请求即复位
+   - 深度检索开关：`Toggle` 或小号 pill，绑定 `deepSearch`，写入 settings
+4. 请求体：`{ question, kbId, webSearch, deepSearch }`，`strategy` 字段删除
+5. `frontend/src/api.ts` 的 `Settings` 类型同步改：删 `strategy`，加 `channels`、`deepSearch`、`webMode`
+
+### 样式 bug（用户反馈：下拉框没有样式）
+
+现状：`.select-pill` 在 `styles.css:7` 有定义（`border:1px solid #e9ecdf` + `background:#fbfcf7`），但 `readability.css:3` 把 `.select-pill,.select-pill select` 的颜色统一成 `#72835f`、padding 改成 `6px 8px`，两处叠加后边框色 `#e9ecdf` 与背景 `#fbfcf7` 在白底上几乎不可见，观感等于无样式。
+
+修法（只修保留下来的知识库选择器 + 新增控件，不要修即将删除的策略下拉）：
+
+- `.select-pill` 边框改 `#d9e1d0`（与 `.composer` 同色），背景改 `#fff`，加 `transition: border-color .2s`
+- 补 `.select-pill:hover { border-color:#b4c9aa }` 与 `.select-pill:focus-within { border-color:#9eb395; box-shadow:0 0 0 3px #9eb39522 }`
+- 明确 `.select-pill > svg { width:13px; height:13px; flex-shrink:0; color:#8b9a7c }`。现在主样式没定死 svg 尺寸，lucide 默认 24px 会撑破胶囊
+- 新增控件复用同一组值，不要引入新 CSS 变量
+
+验收方式：`npm run dev` 后在 1440 / 1250 / 760 三个断点各截一张图，确认控件不溢出、不换行、边框可见。
 
 ---
 
-## P0-1 建向量索引
+## 实施顺序
 
-```sql
-CREATE INDEX IF NOT EXISTS idx_kh_chunk_vec ON kh_rag_chunk
-USING hnsw (embedding_vector vector_cosine_ops) WITH (m = 16, ef_construction = 64);
-```
+1. **F4** — 独立文件，零依赖，先做（结构化输出加固是后面所有 LLM 节点的地基）
+2. **F1** — 改动最大，单独一个 commit
+3. **F3** — 依赖 F1 的 `isSmallTalk`
+4. **F2** — 依赖 F1 的 settings 结构
+5. **F6** — 依赖 F1/F2 的字段命名
+6. **F5** — 最后做，只影响 `local` / `es` 切换，与前五项无耦合
 
-用 `EXPLAIN` 确认 `searchEmbeddings` 走到该索引。
-
-两条前置：`WHERE` 里的 `vector_dims(embedding_vector) = vector_dims($3::vector)` 是逐行函数调用，把维度校验挪到写入时（`setEmbedding` 已校验），查询里删掉。另外当 `id = ANY(...)` 覆盖大半张表时，规划器选 seq scan 是正常的——**不要为了通过验收去 `SET enable_seqscan = off`**，索引的收益从片段过万才体现。
-
-## P0-2 打开 LangSmith tracing
-
-环境变量 `LANGSMITH_TRACING=true` / `LANGSMITH_API_KEY` / `LANGSMITH_PROJECT`。
-
-用 `traceable` 包住 `embed`、`rerank`、`complete`，`run_type` 分别用 `retriever` / `llm` / `llm`。要求：一次对话能看到每个节点的输入输出、耗时、每次模型调用的 token 数。
-
-完成标志：一次对话的 trace ≥ 6 个节点、≥ 3 次模型调用。
-
-## P1-1 BM25 换内存倒排
-
-写入/更新片段时维护 `term → chunkIds`（`Intl.Segmenter('zh-CN')` 分词），查询只扫 posting list，不再全量扫描。
-
-`k1=1.2` / `b=0.75` / Lucene IDF 公式保持不变，只换取数方式。
-
-## P1-2 ES 二选一
-
-要么 compose 里装 IK 插件 + 启动时创建显式 mapping（`ik_max_word`，`title^2`），要么把 `RETRIEVAL_BACKEND` 固定为 `local` 并删除 ES 分支。
-
-不允许保留「配了但没配好」的中间状态。
-
-## P1-3 补 grade_docs + refine
-
-一次把 top 10 片段塞进一个 prompt，返回 `{"片段id": "relevant|partial|irrelevant"}` 映射，**不要逐篇调用**。
-
-分流：
-
-- 全 relevant → `generate`
-- 有 partial → `refine`（丢弃 irrelevant）→ `generate`
-- 全 irrelevant → `rewrite_query`（≤ 1 次）→ 回召回
-- 重查仍无关 → `web_search`
-
-## P1-4 web 改成第三路召回
-
-`web_search` 结果不再重排后追加：先过 `grade_web`，够格才进 `fuse` 作为第三路 channel（带固定先验 rank），不判直接用会把 SEO 垃圾塞进 prompt。不够格走 `give_up`。
-
-## P2-1 补 check_answer（先异步）
-
-复用 `evaluation/evaluation-judges.ts` 的 groundedness prompt。
-
-**先做成异步标注**：答案先流式返回，自检结果只写 trace 和评估表，不阻塞首字。攒够数据再决定是否前置拦截。
-
-## P2-2 补 give_up
-
-穷尽后输出「知识库中没有相关信息」，不要编。这是正常出口，不是失败。
-
----
-
-## 明确不做
-
-- **不要加通用 `tool_call` / function calling 分支。** 输入域收敛、三分路由准确率低于二分、工具调用需要 schema/权限/审计一整套。若要支持「哪些文档 / 谁上传 / 最近更新」，用正则规则 + 直接 SQL 查 `kh_document`，不要过 LLM 路由
-- 不要引入 LangChain 的 ChatModel / Embeddings / VectorStore，现有原生 fetch 是有意为之
-- 不要动 ACL：`searchEmbeddings(ids, model, vector)` 的授权 ID 过滤必须保留
-- 不要改 `kh_rag_chunk` 双列设计（`embedding` JSONB 兼容旧数据 + `embedding_vector` vector）
-- 不要改成多实例架构，单进程假设（评估队列、对话互斥、雪花 ID）不在本次范围
+每步跑 `npm run build`，F1 之后必须跑 `backend/test/rag-refactor.cjs` 并按新结构更新断言。
 
 ## 验收
 
 1. `npm run build` 与 `npm run test` 通过
-2. 图里不再出现 `index` 游标，也没有 `index + x` 形式的返回值
-3. 4 条 query 的召回在 trace 里是 4 个并行分支，不是 1 个节点跑 4 次
-4. hybrid 策略的 trace 里没有 `route` / `assess` / `plan` 节点
-5. web 结果以 `channel: 'web'` 出现在 `fuse` 的输入里，不是追加在 `selected` 末尾
-6. 同一 `thread_id` 二次 `invoke` 能读到上一轮状态（checkpointer 生效）
-7. 检索 P95 延迟较改前下降 ≥ 40%（改前先测基线，写进 PR 描述）
-8. 断网或模型 Key 缺失时降级到 BM25 + 摘录模式，不返回 500
-9. `EXPLAIN` 在片段数 ≥ 1 万时走索引；当前规模若仍是 seq scan，在 PR 里写明原因即可，不要强改规划器
+2. `rag.service.ts` 里只有一个 `buildGraph()` 调用，构造函数不再有 `strategies.map`
+3. `grep strategy backend/src/rag frontend/src/Chat.tsx` 无结果（`evaluation` 与 `ui.tsx` 的 `strategies` 常量除外）
+4. 默认配置下问「你好」直接返回一句话，不产生检索 trace
+5. 默认配置下问「什么是 RAG」走检索，无结果时返回 `noEvidence` 文案，不返回「知识库中没有相关信息」
+6. `webMode: 'off'` 时 `exhausted()` 永远返回 `give_up`；`'manual'` 下不带 `webSearch` 的同一次请求不联网
+7. 联网回答的 context 里出现 `[1|内部]` / `[3|网络]` 前缀，正文引用网络来源时带标注
+8. `deepSearch: false` 时 trace 无 `plan_next`；为 `true` 且证据不足时有一次回边，`attempts.hop` 停在 1
+9. `maxTokens` 调至 50 触发截断时，抛的是「输出被截断」而不是「模型不可用」，且不降级到 extract
+10. `RETRIEVAL_BACKEND=elasticsearch` 且 ES 未启动时，检索仍走本地倒排，返回 200 并带 warning
+11. 建好索引后 `curl "localhost:9200/_mapping"` 能看到 `ik_max_word` / `ik_smart`
+12. `RETRIEVAL_BACKEND=both` 时同一问题在 trace 里出现三个 channel：`语义 · pgvector` / `BM25` / `Elasticsearch`
 
-## 顺序提醒
+## 明确不做（重申）
 
-先测基线 → 再开 trace → 再动结构。顺序反了，后面所有「有没有变快」的判断都是凭感觉。
+- 不动 `fuse` 的 `.slice(0, 10)`
+- 不动 `fuseCandidates` 的去重键
+- 不瘦身 state
+- 不引入 LangChain 的 ChatModel / Embeddings / VectorStore
+- 不改 `kh_rag_chunk` 双列设计
+- 不加 function calling 分支
+- 不改多实例假设
