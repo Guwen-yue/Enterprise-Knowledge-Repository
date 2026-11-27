@@ -481,4 +481,3 @@ export class RagService {
     return result;
   }
 }
-
