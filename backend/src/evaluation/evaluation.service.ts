@@ -16,7 +16,7 @@ import { UserService } from '../user/user.service';
 import { DatasetEntity } from './entities/dataset.entity';
 import { EvaluationRunEntity, type EvaluationResult, type Scores } from './entities/evaluation-run.entity';
 import { CreateDatasetDto, StartEvaluationDto } from './dto/evaluation.dto';
-import { localJudges } from './evaluation-judges';
+import { GROUNDEDNESS_PROMPT, localJudges } from './evaluation-judges';
 
 @Injectable()
 export class EvaluationService implements OnApplicationBootstrap {
@@ -80,7 +80,7 @@ export class EvaluationService implements OnApplicationBootstrap {
 
   private async judges(question: string, answer: string, reference: string, sources: RetrievedSource[]): Promise<Scores> {
     const prompts: Array<[keyof Scores, string]> = [
-      ['groundedness', '回答事实是否被资料支持？完全支持为1，关键事实编造为0。'],
+      ['groundedness', GROUNDEDNESS_PROMPT],
       ['helpfulness', '回答是否正确且完整地回答问题？参考答案用于核验，允许不同措辞。'],
       ['relevance', '召回资料是否相关并包含回答所需证据？充分相关为1，全部无关为0。'],
     ];

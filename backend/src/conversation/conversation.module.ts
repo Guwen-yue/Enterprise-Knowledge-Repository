@@ -7,9 +7,12 @@ import { AiSessionEntity } from './entities/ai-session.entity';
 import { AiMessageEntity } from './entities/ai-message.entity';
 import { ConversationController } from './conversation.controller';
 import { ConversationService } from './conversation.service';
+import { AiModule } from '../ai/ai.module';
+import { AnswerCheckEntity } from '../evaluation/entities/answer-check.entity';
+import { AnswerCheckService } from '../evaluation/answer-check.service';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([AiSessionEntity, AiMessageEntity]), KnowledgeModule, RagModule, UserModule],
-  controllers: [ConversationController], providers: [ConversationService], exports: [ConversationService, TypeOrmModule],
+  imports: [TypeOrmModule.forFeature([AiSessionEntity, AiMessageEntity, AnswerCheckEntity]), AiModule, KnowledgeModule, RagModule, UserModule],
+  controllers: [ConversationController], providers: [ConversationService, AnswerCheckService], exports: [ConversationService, TypeOrmModule],
 })
 export class ConversationModule {}

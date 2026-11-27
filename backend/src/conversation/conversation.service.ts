@@ -10,6 +10,9 @@ import type { ChatMessage, RetrievedSource } from '../rag/rag.types';
 import { SearchDto } from '../rag/dto/search.dto';
 import { AiSessionEntity } from './entities/ai-session.entity';
 import { AiMessageEntity } from './entities/ai-message.entity';
+import { ConfigService } from '@nestjs/config';
+import { traceable } from 'langsmith/traceable';
+import { AnswerCheckService } from '../evaluation/answer-check.service';
 
 @Injectable()
 export class ConversationService {
@@ -21,7 +24,14 @@ export class ConversationService {
     private readonly knowledge: KnowledgeService,
     private readonly rag: RagService,
     private readonly users: UserService,
-  ) {}
+    private readonly answerChecks: AnswerCheckService,
+    config: ConfigService,
+  ) {
+    this.stream = traceable<ConversationService['stream']>(this.stream.bind(this), {
+      name: 'conversation', run_type: 'chain', project_name: config.get('LANGSMITH_PROJECT', 'enterprise-knowledge'),
+      tracingEnabled: config.get('LANGSMITH_TRACING') === 'true' && Boolean(config.get('LANGSMITH_API_KEY')),
+    });
+  }
 
   async list(user: AuthUser) {
     return (await this.sessions.find({ where: { userId: user.userId }, order: { updatedAt: 'DESC' } }))
@@ -64,6 +74,7 @@ export class ConversationService {
     await this.owned(user, id);
     if (this.pending.has(id)) throw new ConflictException('请先停止当前回答');
     await this.sessions.delete({ id, userId: user.userId });
+    await this.rag.releaseConversation(user.userId, id);
     return { ok: true };
   }
 
@@ -103,7 +114,10 @@ export class ConversationService {
         session.title = session.title === '新对话' ? dto.question.slice(0, 70) : session.title;
         await manager.getRepository(AiSessionEntity).save(session);
       });
+      await this.rag.releaseConversation(user.userId, id);
       emit('done', { id: answerId });
+      if (prepared.mode === 'model') this.answerChecks.schedule({ userId: user.userId, sessionId: id, messageId: answerId,
+        question: dto.question, answer, sources: prepared.sources });
     } finally { this.pending.delete(id); }
   }
 }

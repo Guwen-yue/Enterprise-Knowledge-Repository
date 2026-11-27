@@ -98,6 +98,55 @@ describe('RAG refactor regression', () => {
     assert.ok(result.trace.some((step) => step.name === '证据精炼'));
   });
 
+  it('maps prompt-local grading IDs back to the original authorized chunk IDs', async () => {
+    const { rag } = fixture({ chunks: [source('101'), source('202')], onModel: async () => ({ '1': 'relevant', '2': 'irrelevant' }) });
+    const result = await rag.retrieve(user, '运费', { queryExpansion: false });
+    assert.deepEqual(result.sources.map((source) => source.id), ['101']);
+  });
+
+  it('runs reranking and batched grading concurrently over the same candidate set', async () => {
+    let ranking = false, grading = false, release, rankingStarted, gradingStarted;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const { rag, ai } = fixture({ onModel: async (messages) => {
+      grading = true;
+      gradingStarted = performance.now();
+      if (ranking) release();
+      await gate;
+      return Object.fromEntries(JSON.parse(messages[1].content).sources.map((source) => [source.id, 'relevant']));
+    } });
+    ai.rerankConfigured = true;
+    ai.rerank = async (_question, sources) => {
+      ranking = true;
+      rankingStarted = performance.now();
+      if (grading) release();
+      await gate;
+      return sources;
+    };
+    const timeout = setTimeout(release, 500);
+    try {
+      const result = await rag.retrieve(user, '运费', { queryExpansion: false });
+      assert.ok(ranking && grading);
+      assert.ok(Math.abs(rankingStarted - gradingStarted) < 200);
+      assert.ok(result.sources.length);
+    } finally { clearTimeout(timeout); }
+  });
+
+  it('bounds evidence-dependent multihop retries with attempts and retains initial evidence', async () => {
+    let plans = 0;
+    const { rag, stats } = fixture({ onModel: async (messages) => {
+      const prompt = messages[0].content;
+      if (prompt.includes('将问题拆')) return { queries: ['问题一', '问题二', '问题三'] };
+      if (prompt.includes('一次审查全部片段')) return Object.fromEntries(JSON.parse(messages[1].content).sources.map((source) => [source.id, 'relevant']));
+      if (prompt.includes('检查证据是否覆盖')) { plans++; return { enough: false, query: '证据补全实体后的问题' }; }
+      throw new Error('Unexpected model invocation');
+    } });
+    const result = await rag.retrieve(user, '多跳问题', { strategy: 'multihop' });
+    assert.equal(plans, 1);
+    assert.deepEqual(stats.embedCalls.map((batch) => batch.length), [4, 1]);
+    assert.ok(result.queries.includes('证据补全实体后的问题'));
+    assert.ok(result.sources.length);
+  });
+
   it('rewrites irrelevant evidence at most once and exits normally when exhausted', async () => {
     const { rag, stats } = fixture({ grade: 'irrelevant' });
     const prepared = await rag.prepareAnswer(user, '质量问题运费');
@@ -156,5 +205,17 @@ describe('RAG refactor regression', () => {
     const result = await rag.retrieve(user, '质量问题运费', { conversationId: 'resume' });
     assert.ok(result.sources.length);
     assert.equal(stats.embedCalls.length, 1);
+  });
+
+  it('reuses completed evidence after a streaming disconnect until the turn is saved', async () => {
+    const { rag, stats } = fixture();
+    const options = { conversationId: 'stream-retry' };
+    const first = await rag.prepareAnswer(user, '质量问题运费', options);
+    const second = await rag.prepareAnswer(user, '质量问题运费', options);
+    assert.deepEqual(second.sources, first.sources);
+    assert.equal(stats.embedCalls.length, 1);
+    await rag.releaseConversation(user.userId, options.conversationId);
+    await rag.prepareAnswer(user, '质量问题运费', options);
+    assert.equal(stats.embedCalls.length, 2);
   });
 });

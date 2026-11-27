@@ -40,5 +40,4 @@ export interface ChatMessage {
 export interface PreparedAnswer extends RetrievalResult {
   answer?: string;
   messages?: ChatMessage[];
-  question?: string;
 }

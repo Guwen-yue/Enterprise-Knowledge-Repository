@@ -60,7 +60,7 @@ Compose 使用独立项目名和命名卷，避免与原项目容器或卷混用
 4. 评估页导入问答集，执行本地词项诊断或事实依据、帮助性、检索相关性三个独立 LLM Judge。
 5. 成员管理使用原角色编码和实际权限矩阵；管理员可修改个人追加权限和文档访问范围。
 
-联网及 LangSmith 上传默认关闭。管理员启用后，联网问题会发送给搜索服务；启用 LangSmith 后，LLM 评估在数据集实验中记录问题、回答、参考答案、引用内容和分数，评估页会提供实验链接。
+联网由管理员开关控制，启用后联网问题会发送给搜索服务。配置 LANGSMITH_TRACING=true、LANGSMITH_API_KEY 和 LANGSMITH_PROJECT 后，tracing 记录图节点、模型请求和 token 用量。评估页的 LangSmith 开关控制数据集实验上传，实验会记录问题、回答、参考答案、引用内容和分数。
 
 检索后端固定为 local，使用随文档写入维护的 BM25 内存倒排与 pgvector HNSW 余弦查询，再用按通道去重的 RRF 融合。联网来源经质量审查后作为第三路参与融合。模型不可用时降级为关键词检索与原文摘录。
 
@@ -76,4 +76,4 @@ Compose 使用独立项目名和命名卷，避免与原项目容器或卷混用
 
 本地诊断是词项覆盖率，不能代表事实正确率。当前版本面向单机整合验证，评估队列和对话互斥位于单进程内；多实例部署需共享任务队列、分布式锁与节点 ID。生产部署应关闭 DB_SYNCHRONIZE，审查数据库迁移，并配置 TLS、应用数据库账号、备份和容量监控。关闭 `DB_SYNCHRONIZE` 的数据库升级时，先启用 `vector` 扩展，并对 `kh_rag_chunk` 添加 `embedding_vector vector`、`embedding_model text` 两列，以及对 `kh_evaluation_run` 添加 `langsmith_url text` 列。应用启动时会迁移旧 JSONB 向量。尚未完成公网部署或并发压测。
 
-实现映射见 docs/integration.md，具体验收结果见 docs/validation.md。
+实现映射见 docs/integration.md，原整合验收结果见 docs/validation.md。RAG 重构的性能、执行计划、tracing 和回归测试记录见 docs/rag-refactor-validation.md。

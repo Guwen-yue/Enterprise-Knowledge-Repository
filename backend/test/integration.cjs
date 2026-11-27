@@ -206,4 +206,47 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
       .send({ roles: ['ROLE_USER'], active: false }).expect(200);
     await api().get('/api/auth/me').set('Authorization', auth(viewerToken)).expect(401);
   });
+
+  it('returns SSE completion before the asynchronous groundedness judge and persists the annotation', async () => {
+    const ai = app.get(AiProviderService);
+    let releaseJudge;
+    const judgeGate = new Promise((resolve) => { releaseJudge = resolve; });
+    Object.assign(ai, {
+      enabled: true,
+      completeJson: async (messages) => {
+        if (messages[0].content.includes('一次审查全部片段')) {
+          return Object.fromEntries(JSON.parse(messages[1].content).sources.map((source) => [source.id, 'relevant']));
+        }
+        if (messages[0].content.includes('独立RAG评估器')) {
+          await judgeGate;
+          return { score: 0.9, reason: '事实受到资料支持' };
+        }
+        return { queries: [] };
+      },
+      stream: async function* () { yield '报销期限为五个工作日。[1]'; },
+    });
+    try {
+      const session = await api().post('/api/conversations').set('Authorization', auth(adminToken)).expect(201);
+      const stream = await api().post('/api/conversations/' + session.body.id + '/messages').set('Authorization', auth(adminToken))
+        .send({ question: '报销期限', queryExpansion: false }).expect(201);
+      assert.match(stream.text, /event: done/);
+      const detail = await api().get('/api/conversations/' + session.body.id).set('Authorization', auth(adminToken)).expect(200);
+      const messageId = detail.body.messages.at(-1).id;
+      const db = app.get(DataSource);
+      assert.equal((await db.query('SELECT * FROM kh_evaluation_answer_check WHERE message_id=$1', [messageId])).length, 0);
+      releaseJudge();
+      let rows;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        rows = await db.query('SELECT score,status FROM kh_evaluation_answer_check WHERE message_id=$1', [messageId]);
+        if (rows.length) break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.equal(rows[0]?.status, 'completed');
+      assert.equal(rows[0]?.score, 0.9);
+      const [message] = await db.query('SELECT trace FROM kh_ai_message WHERE id=$1', [messageId]);
+      assert.ok(message.trace.some((step) => step.name === '回答事实依据自检'));
+      await api().delete('/api/conversations/' + session.body.id).set('Authorization', auth(adminToken)).expect(200);
+      assert.equal((await db.query('SELECT * FROM kh_evaluation_answer_check WHERE message_id=$1', [messageId])).length, 0);
+    } finally { releaseJudge(); ai.enabled = false; }
+  });
 });

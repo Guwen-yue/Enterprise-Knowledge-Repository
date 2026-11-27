@@ -22,7 +22,7 @@ export class AiProviderService {
     if (!usage) return;
     try {
       getCurrentRunTree().metadata.usage_metadata = {
-        input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
+        input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? usage.total_tokens ?? 0,
         output_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
         total_tokens: usage.total_tokens ?? ((usage.prompt_tokens ?? usage.input_tokens ?? 0) + (usage.completion_tokens ?? usage.output_tokens ?? 0)),
       };
