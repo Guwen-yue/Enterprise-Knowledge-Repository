@@ -28,14 +28,31 @@ export function keywordRanking(question: string, sources: RetrievedSource[]) {
   }).filter((row) => row.score > 0).sort((a, b) => b.score - a.score);
 }
 
-export function mergeRanks(lists: RetrievedSource[][]) {
+export interface RankedCandidate {
+  source: RetrievedSource;
+  channel: string;
+  rank: number;
+}
+
+export function fuseCandidates(candidates: RankedCandidate[]) {
+  const unique = new Map<string, RankedCandidate>();
+  for (const candidate of candidates) {
+    const key = JSON.stringify([candidate.channel, candidate.source.id]);
+    const previous = unique.get(key);
+    if (!previous || candidate.rank < previous.rank) unique.set(key, candidate);
+  }
   const scores = new Map<string, RetrievedSource>();
-  for (const list of lists) list.forEach((source, index) => {
+  for (const { source, channel, rank } of unique.values()) {
     const previous = scores.get(source.id);
     scores.set(source.id, {
-      ...source, score: (previous?.score || 0) + 1 / (60 + index + 1),
-      channels: [...new Set([...(previous?.channels || []), ...source.channels])],
+      ...source, score: (previous?.score || 0) + 1 / (60 + rank),
+      channels: [...new Set([...(previous?.channels || []), channel])],
     });
-  });
-  return [...scores.values()].sort((a, b) => b.score - a.score);
+  }
+  return [...scores.values()].sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+}
+
+export function mergeRanks(lists: RetrievedSource[][]) {
+  return fuseCandidates(lists.flatMap((list) => list.flatMap((source, position) =>
+    source.channels.map((channel) => ({ source, channel, rank: position + 1 })))));
 }

@@ -75,7 +75,7 @@ export class ConversationService {
       const detail = await this.detail(user, id);
       const history: ChatMessage[] = detail.messages.filter((m) => !m.restricted).slice(-12)
         .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
-      const prepared = await this.rag.prepareAnswer(user, dto.question, dto, history, (s) => emit('step', s), signal);
+      const prepared = await this.rag.prepareAnswer(user, dto.question, { ...dto, conversationId: id }, history, (s) => emit('step', s), signal);
       const check = async () => {
         signal.throwIfAborted();
         const current = await this.users.buildAuthUser(user.userId);

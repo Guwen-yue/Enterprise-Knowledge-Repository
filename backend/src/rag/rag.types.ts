@@ -20,6 +20,7 @@ export interface RetrievalStep {
 
 export interface RetrievalOptions extends Partial<WorkspaceSettings> {
   kbId?: string;
+  conversationId?: string;
 }
 
 export interface RetrievalResult {
@@ -39,4 +40,5 @@ export interface ChatMessage {
 export interface PreparedAnswer extends RetrievalResult {
   answer?: string;
   messages?: ChatMessage[];
+  question?: string;
 }

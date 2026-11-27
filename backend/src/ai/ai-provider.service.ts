@@ -1,10 +1,33 @@
 import { BadGatewayException, ConflictException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { getCurrentRunTree, traceable } from 'langsmith/traceable';
 import type { ChatMessage, RetrievedSource } from '../rag/rag.types';
 
 @Injectable()
 export class AiProviderService {
-  constructor(private readonly config: ConfigService) {}
+  constructor(private readonly config: ConfigService) {
+    const tracingEnabled = this.config.get<string>('LANGSMITH_TRACING') === 'true' && this.langsmithConfigured;
+    const project_name = this.config.get<string>('LANGSMITH_PROJECT', 'enterprise-knowledge');
+    this.complete = traceable<AiProviderService['complete']>(this.complete.bind(this), { name: 'complete', run_type: 'llm', tracingEnabled,
+      project_name, metadata: { ls_provider: 'dashscope', ls_model_name: this.model } });
+    this.embed = traceable<AiProviderService['embed']>(this.embed.bind(this), { name: 'embed', run_type: 'retriever', tracingEnabled,
+      project_name, metadata: { ls_provider: 'dashscope', ls_model_name: this.embeddingModel } });
+    this.rerank = traceable<AiProviderService['rerank']>(this.rerank.bind(this), { name: 'rerank', run_type: 'llm', tracingEnabled,
+      project_name, metadata: { ls_provider: 'dashscope', ls_model_name: this.config.get('RERANK_MODEL', 'qwen3-rerank') } });
+    this.stream = traceable<AiProviderService['stream']>(this.stream.bind(this), { name: 'generate_answer', run_type: 'llm', tracingEnabled,
+      project_name, metadata: { ls_provider: 'dashscope', ls_model_name: this.model }, aggregator: (tokens: string[]) => ({ content: tokens.join('') }) });
+  }
+
+  private recordUsage(usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; input_tokens?: number; output_tokens?: number }) {
+    if (!usage) return;
+    try {
+      getCurrentRunTree().metadata.usage_metadata = {
+        input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
+        output_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
+        total_tokens: usage.total_tokens ?? ((usage.prompt_tokens ?? usage.input_tokens ?? 0) + (usage.completion_tokens ?? usage.output_tokens ?? 0)),
+      };
+    } catch { /* Tracing may be disabled for local operation. */ }
+  }
 
   get enabled() { return Boolean(this.config.get<string>('OPENAI_API_KEY')); }
   get model() { return this.config.get<string>('MODEL_NAME', 'qwen-plus'); }
@@ -48,12 +71,13 @@ export class AiProviderService {
     options: { json?: boolean; maxTokens?: number; signal?: AbortSignal } = {},
   ): Promise<string> {
     if (!this.enabled) throw new ConflictException('尚未配置模型 API Key');
-    const result = await this.request<{ choices: { message: { content: string } }[] }>(
+    const result = await this.request<{ choices: { message: { content: string } }[]; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>(
       this.baseUrl + '/chat/completions', {
         model: this.model, messages, temperature: 0.1, max_tokens: options.maxTokens || 1800,
         ...(options.json ? { response_format: { type: 'json_object' } } : {}),
       }, this.headers(), options.signal,
     );
+    this.recordUsage(result.usage);
     const content = result.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new BadGatewayException('模型未返回有效回答');
     return content;
@@ -67,11 +91,12 @@ export class AiProviderService {
 
   async embed(texts: string[], signal?: AbortSignal) {
     if (!this.enabled) throw new ConflictException('语义检索需要配置嵌入模型');
-    const result = await this.request<{ data: { index: number; embedding: number[] }[] }>(
+    const result = await this.request<{ data: { index: number; embedding: number[] }[]; usage?: { prompt_tokens: number; total_tokens: number } }>(
       this.baseUrl + '/embeddings',
       { model: this.embeddingModel, input: texts, encoding_format: 'float' },
       this.headers(), signal,
     );
+    this.recordUsage(result.usage);
     const vectors = (result.data || []).sort((a, b) => a.index - b.index).map((entry) => entry.embedding);
     if (vectors.length !== texts.length || vectors.some((v) => !Array.isArray(v) || !v.length || v.some((n) => !Number.isFinite(n)))) {
       throw new BadGatewayException('嵌入模型返回无效向量');
@@ -84,7 +109,7 @@ export class AiProviderService {
     const response = await fetch(this.baseUrl + '/chat/completions', {
       method: 'POST',
       headers: { ...this.headers(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: this.model, messages, temperature: 0.15, stream: true, max_tokens: 2500 }),
+      body: JSON.stringify({ model: this.model, messages, temperature: 0.15, stream: true, stream_options: { include_usage: true }, max_tokens: 2500 }),
       signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
     });
     if (!response.ok || !response.body) throw new BadGatewayException('模型流式请求失败');
@@ -99,8 +124,9 @@ export class AiProviderService {
         if (!line.startsWith('data:')) continue;
         const raw = line.slice(5).trim();
         if (raw === '[DONE]') return;
-        let item: { choices?: { delta?: { content?: string }; finish_reason?: string | null }[] };
+        let item: { choices?: { delta?: { content?: string }; finish_reason?: string | null }[]; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } };
         try { item = JSON.parse(raw); } catch { continue; }
+        this.recordUsage(item.usage);
         if (item.choices?.[0]?.finish_reason) completed = true;
         const token = item.choices?.[0]?.delta?.content;
         if (typeof token === 'string' && token) yield token;
@@ -110,13 +136,14 @@ export class AiProviderService {
   }
 
   async rerank(question: string, sources: RetrievedSource[], topK: number, signal?: AbortSignal) {
-    const result = await this.request<{ output?: { results: { index: number; relevance_score: number }[] } }>(
+    const result = await this.request<{ output?: { results: { index: number; relevance_score: number }[] }; usage?: { total_tokens: number } }>(
       this.config.getOrThrow<string>('RERANK_URL'), {
         model: this.config.get<string>('RERANK_MODEL', 'qwen3-rerank'),
         input: { query: question, documents: sources.map((source) => source.content) },
         parameters: { return_documents: false, top_n: topK },
       }, this.headers(), signal,
     );
+    this.recordUsage(result.usage);
     if (!Array.isArray(result.output?.results)) throw new BadGatewayException('重排返回格式错误');
     return result.output.results.filter((entry) => Number.isInteger(entry.index) && sources[entry.index])
       .map((entry) => ({ ...sources[entry.index], score: entry.relevance_score }));

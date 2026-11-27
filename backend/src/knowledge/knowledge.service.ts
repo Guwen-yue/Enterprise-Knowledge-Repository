@@ -30,6 +30,7 @@ export function splitDocument(content: string, size = 750, overlap = 120) {
 
 @Injectable()
 export class KnowledgeService implements OnApplicationBootstrap {
+  private readonly vectorIndexes = new Map<number, Promise<void>>();
   constructor(
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
@@ -54,6 +55,26 @@ export class KnowledgeService implements OnApplicationBootstrap {
                    AND NOT jsonb_path_exists(embedding, '$.vector[*] ? (@.type() != "number")')
                  ELSE false END
     `);
+    const dimensions = await this.chunkRepo.query<{ dimensions: number }[]>(
+      'SELECT DISTINCT vector_dims(embedding_vector) AS dimensions FROM kh_rag_chunk WHERE embedding_vector IS NOT NULL',
+    );
+    for (const { dimensions: size } of dimensions) await this.ensureVectorIndex(size);
+  }
+
+  private async ensureVectorIndex(dimensions: number) {
+    // The legacy vector column has no typmod and can contain multiple dimensions.
+    // A partial expression index preserves that schema and excludes incompatible vectors.
+    if (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > 2000) return;
+    let pending = this.vectorIndexes.get(dimensions);
+    if (!pending) {
+      pending = this.chunkRepo.query(
+        'CREATE INDEX IF NOT EXISTS idx_kh_chunk_vec_' + dimensions +
+        ' ON kh_rag_chunk USING hnsw ((embedding_vector::vector(' + dimensions +
+        ')) vector_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE vector_dims(embedding_vector) = ' + dimensions,
+      ).then(() => undefined).catch((error) => { this.vectorIndexes.delete(dimensions); throw error; });
+      this.vectorIndexes.set(dimensions, pending);
+    }
+    await pending;
   }
 
   canRead(user: AuthUser, document: DocumentEntity) {
@@ -241,17 +262,21 @@ export class KnowledgeService implements OnApplicationBootstrap {
 
   async searchEmbeddings(ids: string[], model: string, vector: number[]) {
     if (!ids.length) return [];
+    const dimensions = vector.length;
+    if (!dimensions || vector.some((value) => !Number.isFinite(value))) return [];
+    const expression = 'embedding_vector::vector(' + dimensions + ')';
     return this.chunkRepo.query<{ id: string; score: number }[]>(`
-      SELECT id::text, 1 - (embedding_vector <=> $3::vector) AS score
+      SELECT id::text, 1 - (${expression} <=> $3::vector) AS score
       FROM kh_rag_chunk
       WHERE id = ANY($1::bigint[]) AND embedding_model = $2
-        AND vector_dims(embedding_vector) = vector_dims($3::vector)
-      ORDER BY embedding_vector <=> $3::vector ASC NULLS LAST
+        AND vector_dims(embedding_vector) = ${dimensions}
+      ORDER BY ${expression} <=> $3::vector ASC NULLS LAST
       LIMIT 30
     `, [ids, model, JSON.stringify(vector)]);
   }
 
   async setEmbedding(id: string, model: string, vector: number[]) {
+    await this.ensureVectorIndex(vector.length);
     await this.chunkRepo.update(id, { embeddingModel: model, embeddingVector: vector });
   }
 }
