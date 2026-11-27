@@ -102,7 +102,6 @@ export class RagService {
 
   private async embedQueries(s: RagState, config: NodeConfig) {
     const embeddings: Record<string, number[]> = {};
-    const warnings: string[] = [];
     if (s.settings.channels.vector && this.ai.enabled && s.hasVectors) {
       try {
         const vectors = await this.ai.embed(s.queries, config.signal);
@@ -111,7 +110,7 @@ export class RagService {
         if (config.signal?.aborted) throw error;
       }
     }
-    return { embeddings, warnings, ...this.step(config, '批量嵌入', Object.keys(embeddings).length + ' 个查询向量') };
+    return { embeddings, ...this.step(config, '批量嵌入', Object.keys(embeddings).length + ' 个查询向量') };
   }
 
   private async recallOne(s: RecallInput, config: NodeConfig) {
@@ -120,11 +119,32 @@ export class RagService {
     const ids = [...allowed.keys()];
     const warnings: string[] = [];
     const wantVector = s.settings.channels.vector && Boolean(s.vector);
-    const searchKeywords = () => this.knowledge.searchKeywords(s.query, ids, s.sparseStatistics);
+    const searchKeywords = async () => {
+      const local = () => this.knowledge.searchKeywords(s.query, ids, s.sparseStatistics)
+        .map((source, position) => ({ source, channel: 'BM25', rank: position + 1 }));
+      if (this.ai.retrievalBackend === 'local') return local();
+      try {
+        const user = config.configurable?.user as AuthUser;
+        const kbId = config.configurable?.kbId as string | undefined;
+        const hits = await this.external.searchKeywords(user, kbId, s.query, config.signal);
+        const external = hits.flatMap(({ id, score }, position) => {
+          // PostgreSQL remains authoritative for current permissions and chunk content.
+          const source = allowed.get(id);
+          return source ? [{ source: { ...source, score }, channel: 'Elasticsearch', rank: position + 1 }] : [];
+        });
+        // In both modes of keyword retrieval, scores are combined by rank. With 'both', a chunk
+        // from BM25 and Elasticsearch counts once per channel in RRF, as intended.
+        return this.ai.retrievalBackend === 'both' ? [...local(), ...external] : external;
+      } catch (error) {
+        if (config.signal?.aborted) throw error;
+        warnings.push('Elasticsearch 不可用，已降级为本地倒排');
+        return local();
+      }
+    };
     const [lexical, dense] = await Promise.all([
       Promise.resolve().then(() => s.settings.channels.keyword ? searchKeywords() : []),
       (async () => {
-        if (!wantVector) return [];
+        if (!wantVector) return undefined;
         try {
           const hits = await this.knowledge.searchEmbeddings(ids, this.ai.embeddingModel, s.vector!);
           return hits.filter((hit) => hit.score > 0.18 && allowed.has(hit.id))
@@ -132,16 +152,17 @@ export class RagService {
         } catch (error) {
           if (config.signal?.aborted) throw error;
           warnings.push('向量查询失败，已使用关键词检索');
-          return [];
+          return undefined;
         }
       })(),
     ]);
     if (s.settings.channels.vector && !wantVector) warnings.push('无可用查询向量，已使用关键词检索');
-    const keywords = s.settings.channels.keyword ? lexical : !dense.length ? searchKeywords() : [];
-    const candidates: RankedCandidate[] = dense.map((source, position) =>
+    const keywords = s.settings.channels.keyword ? lexical : !dense ? await searchKeywords() : [];
+    const candidates: RankedCandidate[] = (dense ?? []).map((source, position) =>
       ({ source, channel: '语义 · pgvector', rank: position + 1 }));
-    candidates.push(...keywords.map((source, position) => ({ source, channel: 'BM25', rank: position + 1 })));
-    return { candidates, warnings, ...this.step(config, '单查询召回', s.query) };
+    candidates.push(...keywords);
+    const channels = [...new Set(candidates.map(({ channel }) => channel))].join(' / ');
+    return { candidates, warnings, ...this.step(config, '单查询召回', channels ? s.query + ' · ' + channels : s.query) };
   }
 
   private fuse(s: RagState, config: NodeConfig) {
@@ -383,9 +404,9 @@ export class RagService {
       position: chunk.position, score: 0, channels: [], source: 'knowledge',
     }));
     const threadId = user.userId + ':' + (conversationId || randomUUID());
-    const scope = createHash('sha256').update(JSON.stringify({ question, settings, webRequested,
+    const scope = createHash('sha256').update(JSON.stringify({ question, settings, webRequested, kbId,
       sources: [...sources].sort((a, b) => a.id.localeCompare(b.id)) })).digest('hex');
-    const config = { configurable: { thread_id: threadId, emit, started }, signal, recursionLimit: 80 };
+    const config = { configurable: { thread_id: threadId, emit, started, user, kbId }, signal, recursionLimit: 80 };
     const previous = conversationId ? await this.graph.getState(config) : undefined;
     const sameTurn = previous?.values.scope === scope;
     const resuming = sameTurn && previous.next.length > 0;
@@ -479,10 +500,7 @@ export class RagService {
   }
 
   async publish(user: AuthUser) {
-    const chunks = await this.knowledge.authorizedChunks(user, undefined, true);
-    const result = await this.external.publish(chunks.map((chunk) => ({
-      ...chunk, embedding: chunk.embeddingModel === this.ai.embeddingModel && chunk.embeddingVector ? { vector: chunk.embeddingVector } : null,
-    })));
+    const result = await this.knowledge.publishSearchIndex(user);
     await this.audit.record(user.userId, 'retrieval.publish', result.published + ' 个片段');
     return result;
   }

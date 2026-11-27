@@ -15,7 +15,7 @@ function extractJson(text: string): string {
   for (let i = start; i < text.length; i++) {
     const char = text[i];
     if (quoted) {
-      if (char.charCodeAt(0) === 92) i++;
+      if (char === '\\') i++;
       else if (char === '"') quoted = false;
     } else if (char === '"') quoted = true;
     else if (char === '{' || char === '[') closing.push(char === '{' ? '}' : ']');
@@ -59,7 +59,10 @@ export class AiProviderService {
   get rerankConfigured() { return this.enabled && Boolean(this.config.get('RERANK_URL')); }
   get webConfigured() { return Boolean(this.config.get('BOCHA_API_KEY')); }
   get langsmithConfigured() { return Boolean(this.config.get('LANGSMITH_API_KEY')); }
-  get retrievalBackend() { return 'local' as const; }
+  get retrievalBackend() {
+    const backend = this.config.get('RETRIEVAL_BACKEND', 'local');
+    return backend === 'elasticsearch' || backend === 'both' ? backend : 'local';
+  }
 
   private get baseUrl() {
     return this.config.get<string>('OPENAI_BASE_URL', 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/$/, '');

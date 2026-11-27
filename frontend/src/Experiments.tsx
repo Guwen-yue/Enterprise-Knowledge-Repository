@@ -7,7 +7,6 @@ import {
   Clipboard,
   Database,
   FlaskConical,
-  Layers3,
   LoaderCircle,
   Play,
   Search,
@@ -35,12 +34,14 @@ export function Retrieval({
   bootstrap: Bootstrap;
   notify: (s: string) => void;
 }) {
-  const [strategy, setStrategy] = useState("hybrid"),
+  const [channels, setChannels] = useState(bootstrap.settings.channels),
+    [deepSearch, setDeepSearch] = useState(bootstrap.settings.deepSearch),
+    [webSearch, setWebSearch] = useState(false),
     [query, setQuery] = useState("出差回来后，需要在多久内提交报销？"),
     [kbId, setKbId] = useState(""),
-    [topK, setTopK] = useState(5),
-    [rerank, setRerank] = useState(true),
-    [expansion, setExpansion] = useState(true),
+    [topK, setTopK] = useState(bootstrap.settings.topK),
+    [rerank, setRerank] = useState(bootstrap.settings.rerank),
+    [expansion, setExpansion] = useState(bootstrap.settings.queryExpansion),
     [busy, setBusy] = useState(false),
     [result, setResult] = useState<{
       sources: Source[];
@@ -49,6 +50,7 @@ export function Retrieval({
       queries: string[];
     } | null>(null),
     [error, setError] = useState("");
+  const manualWeb = bootstrap.capabilities.web && bootstrap.settings.webMode === "manual";
   async function run(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -57,7 +59,9 @@ export function Retrieval({
       setResult(
         await post("/search", {
           question: query,
-          strategy,
+          channels,
+          deepSearch,
+          webSearch: manualWeb && webSearch,
           kbId: kbId || undefined,
           topK,
           rerank,
@@ -75,7 +79,7 @@ export function Retrieval({
       <PageHeading
         eyebrow="RETRIEVAL LAB"
         title="让好问题，找到好答案。"
-        description="观察不同策略的召回效果，在真实文档中验证你的检索方案。"
+        description="调整召回通道和检索选项，在真实文档中验证结果。"
       >
         <Badge tone="neutral">
           <FlaskConical size={12} />
@@ -89,26 +93,20 @@ export function Retrieval({
             <h2>检索配置</h2>
           </div>
           <form onSubmit={run} className="form-stack">
-            <label>选择策略</label>
-            <div className="strategy-list">
-              {strategies.map((s) => (
-                <button
-                  type="button"
-                  key={s.id}
-                  className={
-                    "strategy-option " + (strategy === s.id ? "active" : "")
-                  }
-                  onClick={() => setStrategy(s.id)}
-                >
-                  <Layers3 size={18} />
-                  <div>
-                    <strong>{s.name}</strong>
-                    <p>{s.note}</p>
-                  </div>
-                  <span className="radio-dot" />
-                </button>
-              ))}
-            </div>
+            <Toggle
+              checked={channels.vector}
+              onChange={(vector) => setChannels({ ...channels, vector })}
+              label="语义召回"
+              disabled={channels.vector && !channels.keyword}
+            />
+            <Toggle
+              checked={channels.keyword}
+              onChange={(keyword) => setChannels({ ...channels, keyword })}
+              label="关键词召回"
+              disabled={channels.keyword && !channels.vector}
+            />
+            <Toggle checked={deepSearch} onChange={setDeepSearch} label="深度检索" />
+            {manualWeb && <Toggle checked={webSearch} onChange={setWebSearch} label="允许联网补充" />}
             <label>
               知识空间
               <select value={kbId} onChange={(e) => setKbId(e.target.value)}>
@@ -204,8 +202,7 @@ export function Retrieval({
                   召回结果 <span>{result.sources.length}</span>
                 </h2>
                 <span>
-                  {result.trace.at(-1)?.ms || 0} ms ·{" "}
-                  {strategies.find((s) => s.id === strategy)?.name}
+                  {result.trace.at(-1)?.ms || 0} ms
                 </span>
               </div>
               {result.warnings.length > 0 && (
@@ -277,7 +274,7 @@ export function Retrieval({
               </div>
               <h3>看见答案背后的检索过程</h3>
               <p>
-                选择策略并运行实验，查看召回片段、
+                配置检索选项并运行实验，查看召回片段、
                 <br />
                 排序来源与检索耗时。
               </p>

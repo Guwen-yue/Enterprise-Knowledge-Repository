@@ -542,8 +542,8 @@ export function WorkspaceSettings({
                 onClick={async () => {
                   setBusy("publish");
                   try {
-                    await post("/index/publish");
-                    notify("外部索引已同步");
+                    const result = await post<{ warnings: string[] }>("/index/publish");
+                    notify(result.warnings.length ? result.warnings.join("；") : "外部索引已同步");
                   } catch (e) {
                     notify((e as Error).message);
                   } finally {

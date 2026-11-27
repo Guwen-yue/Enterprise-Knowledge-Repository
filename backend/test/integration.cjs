@@ -8,6 +8,9 @@ const { resolve } = require('node:path');
 const { readFileSync, existsSync } = require('node:fs');
 const { parse } = require('dotenv');
 const { DataSource } = require('typeorm');
+const { ConfigService } = require('@nestjs/config');
+const { EsIndexInit } = require('../dist/ai/es-index.init');
+const { ExternalIndexService } = require('../dist/ai/external-index.service');
 const { AiProviderService } = require('../dist/ai/ai-provider.service');
 const { KnowledgeService } = require('../dist/knowledge/knowledge.service');
 const { DocumentContentService } = require('../dist/knowledge/document-content.service');
@@ -70,6 +73,8 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
     const reloaded = await api().get('/api/bootstrap').set('Authorization', auth(adminToken)).expect(200);
     assert.equal(reloaded.body.settings['migration.internal.test'], undefined);
     await api().put('/api/settings').set('Authorization', auth(adminToken)).send(reloaded.body.settings).expect(200);
+    await api().put('/api/settings').set('Authorization', auth(adminToken))
+      .send({ channels: { vector: false, keyword: false } }).expect(400);
     await api().get('/api/documents').expect(401);
   });
 
@@ -112,6 +117,10 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
     assert.equal(shared.body.sources[0].documentId, sharedDocId);
     await api().post('/api/search').set('Authorization', auth(viewerToken)).send({ question: 'x', topK: 13 }).expect(400);
     await api().post('/api/search').set('Authorization', auth(viewerToken)).send({ question: 'x', webEnabled: true }).expect(400);
+    const greeting = await api().post('/api/search').set('Authorization', auth(viewerToken))
+      .send({ question: '你好？', webSearch: true, deepSearch: true }).expect(201);
+    assert.equal(greeting.body.direct, true);
+    assert.deepEqual(greeting.body.trace, []);
   });
 
   it('uses pgvector for authorized chunks and ignores mismatched models and dimensions', async () => {
@@ -133,6 +142,80 @@ describe('Enterprise Nest integration — isolated PostgreSQL and MongoDB', () =
       assert.ok(res.body.sources[0].channels.some((channel) => channel.includes('pgvector')));
     } finally {
       ai.enabled = false;
+    }
+  });
+
+  it('returns authorized local keyword results with a warning when Elasticsearch is down', async () => {
+    const ai = app.get(AiProviderService);
+    const config = app.get(ConfigService);
+    const oldUrl = config.get('ELASTICSEARCH_URL');
+    config.set('ELASTICSEARCH_URL', 'http://127.0.0.1:1');
+    ai.retrievalBackend = 'elasticsearch';
+    try {
+      const result = await api().post('/api/search').set('Authorization', auth(viewerToken))
+        .send({ question: '琥珀计划报销', queryExpansion: false, channels: { vector: false, keyword: true } }).expect(201);
+      assert.equal(result.body.sources[0].documentId, sharedDocId);
+      assert.ok(result.body.sources[0].channels.includes('BM25'));
+      assert.ok(result.body.warnings.includes('Elasticsearch 不可用，已降级为本地倒排'));
+    } finally {
+      ai.retrievalBackend = 'local';
+      config.set('ELASTICSEARCH_URL', oldUrl || '');
+    }
+  });
+
+  it('uses live IK mapping, syncs changes and fuses three authorized retrieval channels', {
+    skip: !process.env.RAG_TEST_ELASTICSEARCH_URL,
+  }, async () => {
+    const ai = app.get(AiProviderService);
+    const config = app.get(ConfigService);
+    const index = app.get(EsIndexInit);
+    const external = app.get(ExternalIndexService);
+    const knowledge = app.get(KnowledgeService);
+    const oldUrl = config.get('ELASTICSEARCH_URL');
+    config.set('ELASTICSEARCH_URL', process.env.RAG_TEST_ELASTICSEARCH_URL);
+    ai.retrievalBackend = 'both';
+    const ids = [];
+    try {
+      await index.onModuleInit();
+      const response = await index.fetch('/_mapping');
+      assert.equal(response.ok, true);
+      const [{ mappings }] = Object.values(await response.json());
+      assert.equal(mappings.properties.content.analyzer, 'ik_max_word');
+      assert.equal(mappings.properties.content.search_analyzer, 'ik_smart');
+      const question = '蓝鲸项目验收条件';
+      for (const teamId of [undefined, '91']) {
+        const created = await api().post('/api/documents').set('Authorization', auth(adminToken))
+          .send(body({ title: question, content: question + '包含质量检查报告。', teamId })).expect(201);
+        assert.equal(created.body.warnings, undefined);
+        ids.push(created.body.id);
+      }
+      const [shared, teamOnly] = ids;
+      const viewer = { roles: ['ROLE_USER'], permissions: ['document:list'], teamIds: [] };
+      const chunks = await app.get(DataSource).query('SELECT id::text, document_id::text FROM kh_rag_chunk WHERE document_id = ANY($1::bigint[])', [ids]);
+      const chunkId = chunks.find((row) => row.document_id === shared).id;
+      const restrictedChunkId = chunks.find((row) => row.document_id === teamOnly).id;
+      assert.deepEqual((await external.searchKeywords(viewer, spaceId, question)).map(({ id }) => id), [chunkId]);
+      assert.ok((await external.searchKeywords({ ...viewer, teamIds: ['91'] }, spaceId, question)).some(({ id }) => id === restrictedChunkId));
+      assert.deepEqual(await external.searchKeywords(viewer, 'other-space', question), []);
+      await knowledge.setEmbedding(chunkId, ai.embeddingModel, [1, 0]);
+      Object.assign(ai, { enabled: true, embed: async () => [[1, 0]], completeJson: async (messages) =>
+        Object.fromEntries(JSON.parse(messages[1].content).sources.map(({ id }) => [id, 'relevant'])) });
+      const hit = await api().post('/api/search').set('Authorization', auth(viewerToken))
+        .send({ question, queryExpansion: false }).expect(201);
+      assert.deepEqual(new Set(hit.body.sources[0].channels), new Set(['语义 · pgvector', 'BM25', 'Elasticsearch']));
+      assert.match(hit.body.trace.find(({ name }) => name === '单查询召回').detail, /pgvector.*BM25.*Elasticsearch/);
+      await api().patch('/api/documents/' + shared).set('Authorization', auth(adminToken))
+        .send({ title: '新词山雀', content: '新词山雀是园区常见鸟类。' }).expect(200);
+      assert.deepEqual(await external.searchKeywords(viewer, spaceId, question), []);
+      assert.equal((await external.searchKeywords(viewer, spaceId, '新词山雀')).length, 1);
+      await api().patch('/api/documents/' + shared + '/access').set('Authorization', auth(adminToken))
+        .send({ roles: ['ROLE_ADMIN'] }).expect(200);
+      assert.deepEqual(await external.searchKeywords(viewer, spaceId, '新词山雀'), []);
+    } finally {
+      for (const id of ids) await api().delete('/api/documents/' + id).set('Authorization', auth(adminToken)).expect(200);
+      ai.enabled = false;
+      ai.retrievalBackend = 'local';
+      config.set('ELASTICSEARCH_URL', oldUrl || '');
     }
   });
 

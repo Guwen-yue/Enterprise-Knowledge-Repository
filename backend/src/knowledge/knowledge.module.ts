@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { AiModule } from '../ai/ai.module';
 import { MongooseModule } from '@nestjs/mongoose';
 import { DocumentEntity } from './entities/document.entity';
 import { DocumentChunkEntity } from './entities/document-chunk.entity';
@@ -14,6 +15,7 @@ import { KnowledgeSpaceController } from './knowledge-space.controller';
 
 @Module({
   imports: [
+    AiModule,
     TypeOrmModule.forFeature([DocumentEntity, DocumentChunkEntity, KnowledgeSpaceEntity, RoleEntity]),
     MongooseModule.forFeature([{ name: DocumentContent.name, schema: DocumentContentSchema }]),
   ],

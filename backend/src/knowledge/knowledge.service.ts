@@ -1,6 +1,7 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { ExternalIndexService, type SearchIndexDocument } from '../ai/external-index.service';
 import type { AuthUser } from '../auth/auth-user.interface';
 import { RoleCode } from '../common/constants/roles';
 import { IdService } from '../common/id.service';
@@ -47,6 +48,7 @@ export class KnowledgeService implements OnApplicationBootstrap {
     private readonly contents: DocumentContentService,
     private readonly ids: IdService,
     private readonly audit: AuditService,
+    private readonly external: ExternalIndexService,
   ) {}
 
   async onApplicationBootstrap() {
@@ -78,6 +80,31 @@ export class KnowledgeService implements OnApplicationBootstrap {
       score: 0, channels: [], source: 'knowledge',
     }));
     this.sparse.replaceDocument(documentId, sources);
+  }
+
+  private async syncSearchDocument(id: string) {
+    return this.external.syncDocument(id, async () => {
+      const document = await this.documentRepo.findOneBy({ id, deleted: false, status: 1 });
+      if (!document) return null;
+      const chunks = await this.chunkRepo.findBy({ documentId: id });
+      return { ...document, chunks };
+    });
+  }
+
+  async publishSearchIndex(user: AuthUser) {
+    return this.external.publish(async () => {
+      const active = await this.documentRepo.findBy({ deleted: false, status: 1 });
+      const documents = new Map<string, SearchIndexDocument>(active.filter((doc) => this.canRead(user, doc))
+        .map((doc) => [doc.id, { ...doc, chunks: [] }]));
+      const ids = [...documents.keys()];
+      for (let offset = 0; offset < ids.length; offset += 1000) {
+        const chunks = await this.chunkRepo.createQueryBuilder('chunk')
+          .select(['chunk.id', 'chunk.documentId', 'chunk.content', 'chunk.position'])
+          .where('chunk.document_id IN (:...ids)', { ids: ids.slice(offset, offset + 1000) }).getMany();
+        for (const chunk of chunks) documents.get(chunk.documentId)!.chunks.push(chunk);
+      }
+      return [...documents.values()];
+    });
   }
 
   sparseStatistics(ids: string[]) { return this.sparse.statistics(new Set(ids)); }
@@ -213,8 +240,9 @@ export class KnowledgeService implements OnApplicationBootstrap {
       throw error;
     }
     await this.refreshSparseDocument(documentId);
+    const warnings = await this.syncSearchDocument(documentId);
     await this.audit.record(user.userId, 'document.create', documentId);
-    return { id: documentId };
+    return { id: documentId, ...(warnings.length ? { warnings } : {}) };
   }
 
   async update(user: AuthUser, id: string, dto: UpdateDocumentDto) {
@@ -246,16 +274,18 @@ export class KnowledgeService implements OnApplicationBootstrap {
       throw error;
     }
     await this.refreshSparseDocument(id);
+    const warnings = await this.syncSearchDocument(id);
     await this.audit.record(user.userId, 'document.update', id);
-    return { id };
+    return { id, ...(warnings.length ? { warnings } : {}) };
   }
 
   async updateAccess(user: AuthUser, id: string, roles: string[]) {
     await this.findAccessible(user, id);
     const valid = await this.validateRoles(roles);
     await this.documentRepo.update(id, { accessRoles: valid, updateBy: user.userId });
+    const warnings = await this.syncSearchDocument(id);
     await this.audit.record(user.userId, 'document.access', id);
-    return { ok: true };
+    return { ok: true, ...(warnings.length ? { warnings } : {}) };
   }
 
   async remove(user: AuthUser, id: string) {
@@ -268,8 +298,9 @@ export class KnowledgeService implements OnApplicationBootstrap {
     try { await this.contents.softDelete(id); } catch {
       await this.audit.record(user.userId, 'document.content_cleanup_pending', id);
     }
+    const warnings = await this.syncSearchDocument(id);
     await this.audit.record(user.userId, 'document.delete', id);
-    return { ok: true };
+    return { ok: true, ...(warnings.length ? { warnings } : {}) };
   }
 
   async authorizedChunks(user: AuthUser, kbId?: string, includeVectors = false) {

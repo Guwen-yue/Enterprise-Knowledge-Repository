@@ -26,6 +26,18 @@ services:
       - "127.0.0.1:${MONGO_PORT:-27017}:27017"
     volumes:
       - enterprise-mongo:/data/db
+  elasticsearch:
+    profiles: ["search"]
+    build: ./docker/elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xmx512m -Xms512m"
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - enterprise-elasticsearch:/usr/share/elasticsearch/data
 volumes:
   enterprise-postgres:
   enterprise-mongo:
+  enterprise-elasticsearch:
