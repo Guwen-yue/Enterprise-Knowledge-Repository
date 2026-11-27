@@ -25,6 +25,12 @@ import {
   permissionLabels,
   roleNames,
 } from "./ui";
+const webModes = {
+  off: { label: "关闭", description: "只使用知识库内文档" },
+  manual: { label: "手动", description: "每次提问由用户决定是否联网" },
+  auto: { label: "自动", description: "知识库证据不足时自动联网" },
+} as const;
+
 export function Members({
   bootstrap,
   notify,
@@ -555,19 +561,22 @@ export function WorkspaceSettings({
             <Globe2 size={18} />
             <h2>外部服务</h2>
           </div>
-          <Toggle
-            checked={settings.webMode === "auto"}
-            onChange={(value) =>
-              setSettings({ ...settings, webMode: value ? "auto" : "off" })
-            }
-            label="联网补充"
-            description={
-              bootstrap.capabilities.web
-                ? "知识库证据不足时自动联网。"
-                : "请先在后端配置 BOCHA_API_KEY"
-            }
-            disabled={!bootstrap.capabilities.web}
-          />
+          <fieldset className="settings-web-mode">
+            <legend>联网补充</legend>
+            <div className="settings-web-options">
+              {(["off", "manual", "auto"] as const).map((webMode) => (
+                <label key={webMode}>
+                  <input type="radio" name="webMode" value={webMode} checked={settings.webMode === webMode}
+                    onChange={() => setSettings({ ...settings, webMode })} />
+                  <span title={webModes[webMode].description}>{webModes[webMode].label}</span>
+                </label>
+              ))}
+            </div>
+            <p className="form-note" aria-live="polite">
+              {webModes[settings.webMode].description}
+              {!bootstrap.capabilities.web && "。请先在后端配置 BOCHA_API_KEY"}
+            </p>
+          </fieldset>
           <Toggle
             checked={settings.langsmithEnabled}
             onChange={(value) =>

@@ -185,6 +185,25 @@ describe('RAG refactor regression', () => {
     assert.deepEqual(prepared.sources.map((s) => s.id), ['web-1']);
     assert.ok(prepared.sources[0].score > 0);
     assert.ok(prepared.sources[0].channels.includes('公开网络'));
+    assert.ok(prepared.messages[0].content.includes('[1|网络]'));
+    assert.ok(prepared.messages[0].content.includes('https://example.org/policy'));
+    assert.match(prepared.messages[0].content, /网络来源，请核实/);
+    assert.ok(prepared.warnings.includes('本次回答包含公开网络来源'));
+  });
+
+  it('honors off and manual web modes and separates checkpoints by request permission', async () => {
+    const { rag, stats } = fixture({ grade: 'irrelevant', webEnabled: true });
+    const question = '质量问题运费';
+    const options = { conversationId: 'web-permission', webMode: 'manual' };
+    const denied = await rag.prepareAnswer(user, question, options);
+    assert.equal(denied.answer, RAG_MESSAGES.noEvidence);
+    assert.equal(stats.web, 0);
+    const allowed = await rag.prepareAnswer(user, question, { ...options, webSearch: true });
+    assert.equal(allowed.sources[0].source, 'web');
+    assert.equal(stats.web, 1);
+    const off = await rag.prepareAnswer(user, question, { ...options, webMode: 'off', webSearch: true });
+    assert.equal(off.answer, RAG_MESSAGES.noEvidence);
+    assert.equal(stats.web, 1);
   });
 
   it('rejects low-quality web sources through give_up', async () => {
@@ -204,6 +223,7 @@ describe('RAG refactor regression', () => {
     assert.ok(prepared.sources.some((s) => s.channels.includes('BM25')));
     const streamFallback = fixture({ offline: true });
     const modelPrepared = await streamFallback.rag.prepareAnswer(user, '质量问题运费');
+    assert.ok(modelPrepared.messages[0].content.includes('[1|内部]'));
     let answer = '';
     for await (const token of streamFallback.rag.generate(modelPrepared, new AbortController().signal)) answer += token;
     assert.match(answer, /本地摘录模式/);

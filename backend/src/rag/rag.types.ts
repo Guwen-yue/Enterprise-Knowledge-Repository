@@ -28,6 +28,7 @@ export interface RetrievalStep {
 export interface RetrievalOptions extends Partial<WorkspaceSettings> {
   kbId?: string;
   conversationId?: string;
+  webSearch?: boolean;
 }
 
 export interface RetrievalResult {

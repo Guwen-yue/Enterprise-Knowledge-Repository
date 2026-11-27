@@ -41,6 +41,10 @@ export class RetrievalSettingsDto {
 }
 
 export class RetrievalOptionsDto extends RetrievalSettingsDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsBoolean()
+  webSearch?: boolean;
+
   @IsOptional()
   @IsString()
   kbId?: string;
