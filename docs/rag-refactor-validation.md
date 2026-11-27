@@ -4,13 +4,13 @@
 
 ## 实现范围
 
-- 五种策略分别在服务构造时编译，复用召回与审查子图。查询、候选、证据、改写次数和生成输入由 state 承载。
+- 主图、召回子图与判分子图均在服务构造时编译一次。原五种策略收敛为一张主图加运行期开关（通道、扩写、多跳、联网），策略名仅作为旧配置的兼容映射。查询、候选、证据、改写次数和生成输入由 state 承载。
 - 查询一次批量嵌入，每条查询通过 Send 建立一个并行召回分支，分支内 dense 与 sparse 并发。RRF 对同一通道、同一片段取最小 rank 后计分。
 - MemorySaver 保存中断状态。恢复前重新计算授权文档与内容指纹，回答保存后释放 checkpoint。流式生成中断后可复用已经完成的检索证据。
 - BM25 倒排索引在启动时恢复，在文档创建、更新、删除后维护，查询评分只遍历匹配词的 posting list。授权范围决定语料统计和匹配结果。
-- 检索后端选择 local，移除 ES 与 Milvus 配置分支。原发布接口返回本地索引自动维护的说明。
+- 关键词检索后端保留三态：local 使用进程内倒排，es 使用带 IK 分词的 Elasticsearch，both 让两路同时进入 RRF 融合，由 RETRIEVAL_BACKEND 切换，默认 local。ES 不可用时自动降级为本地倒排并记录警告。Milvus 分支已移除，向量仍由 PostgreSQL 的 pgvector 承载。
 - 同一批 top 10 候选的重排与批量相关性审查并发执行。模型使用临时编号返回映射，应用转换为原始片段 ID。partial 进入 refine 并保留原文，irrelevant 被剔除，全部无关时最多重查一次。
-- 联网来源经过 grade_web 后，以固定先验 rank 作为第三路参加 RRF。质量不合格或证据耗尽时走 give_up，返回“知识库中没有相关信息”。
+- 联网来源经过 grade_web 后，以固定先验 rank 作为第三路参加 RRF。质量不合格或证据耗尽时走 give_up，区分“未召回任何文档”与“有候选但无有效证据”两种文案。
 - 回答先流式返回，再异步运行 groundedness 检查。复用 evaluation-judges 的提示，结果原子写入 kh_evaluation_answer_check 和消息 trace，删除对话时级联删除标注。
 - LangSmith 记录 conversation、图节点、原生模型请求、流式生成和异步自检。模型响应中的 token 用量写入 tracing metadata。
 
