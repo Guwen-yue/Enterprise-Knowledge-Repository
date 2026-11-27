@@ -2,6 +2,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { RagService } = require('../dist/rag/rag.service');
 const { SparseIndex, fuseCandidates } = require('../dist/rag/retrieval-ranking');
+const { RAG_MESSAGES } = require('../dist/rag/rag.types');
+const { ModelOutputTruncatedException } = require('../dist/ai/ai-provider.service');
 const { DEFAULT_SETTINGS } = require('../dist/system/settings.service');
 
 const user = { userId: '1', roles: ['ROLE_ADMIN'], permissions: [], teamIds: [] };
@@ -147,11 +149,32 @@ describe('RAG refactor regression', () => {
     assert.ok(result.sources.length);
   });
 
+  it('handles greetings with history before retrieval and sends knowledge questions to the graph', async () => {
+    const { rag, knowledge } = fixture({ grade: 'irrelevant' });
+    const load = knowledge.authorizedChunks;
+    knowledge.authorizedChunks = async () => { throw new Error('Unexpected retrieval'); };
+    const greeting = await rag.prepareAnswer(user, '你好！', {}, [{ role: 'user', content: '第一轮' }]);
+    assert.equal(greeting.direct, true);
+    assert.deepEqual(greeting.trace, []);
+    assert.match(greeting.messages[0].content, /查询公司内部文档并附引用/);
+    knowledge.authorizedChunks = load;
+    const knowledgeQuestion = await rag.prepareAnswer(user, '什么是 RAG');
+    assert.equal(knowledgeQuestion.direct, false);
+    assert.equal(knowledgeQuestion.answer, RAG_MESSAGES.noEvidence);
+    assert.ok(knowledgeQuestion.trace.length);
+    assert.equal((await fixture({ chunks: [] }).rag.prepareAnswer(user, '什么是 RAG')).answer, RAG_MESSAGES.noDocuments);
+  });
+
+  it('surfaces truncated document grades without extracting ungraded evidence', async () => {
+    const { rag } = fixture({ onModel: async () => { throw new ModelOutputTruncatedException(); } });
+    await assert.rejects(rag.prepareAnswer(user, '质量问题运费', { queryExpansion: false }), /模型输出被截断/);
+  });
+
   it('rewrites irrelevant evidence at most once and exits normally when exhausted', async () => {
     const { rag, stats } = fixture({ grade: 'irrelevant' });
     const prepared = await rag.prepareAnswer(user, '质量问题运费');
     assert.equal(stats.rewrites, 1);
-    assert.equal(prepared.answer, '知识库中没有相关信息');
+    assert.equal(prepared.answer, RAG_MESSAGES.noEvidence);
     assert.deepEqual(prepared.sources, []);
   });
 
@@ -167,7 +190,7 @@ describe('RAG refactor regression', () => {
   it('rejects low-quality web sources through give_up', async () => {
     const { rag } = fixture({ grade: 'irrelevant', webEnabled: true, badWeb: true });
     const prepared = await rag.prepareAnswer(user, '质量问题运费');
-    assert.equal(prepared.answer, '知识库中没有相关信息');
+    assert.equal(prepared.answer, RAG_MESSAGES.noEvidence);
     assert.deepEqual(prepared.sources, []);
   });
 
