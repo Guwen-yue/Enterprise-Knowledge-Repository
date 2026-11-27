@@ -3,7 +3,6 @@ import {
   ArrowUp,
   BookOpen,
   Check,
-  ChevronDown,
   Clipboard,
   FileText,
   Globe2,
@@ -19,6 +18,7 @@ import {
 import { api, post, streamChat } from "./api";
 import type { Bootstrap, Message, Source, Step } from "./api";
 import { Mark, Badge, Markdown } from "./ui";
+import KnowledgeSpaceSelect from "./KnowledgeSpaceSelect";
 export default function Chat({
   bootstrap,
   conversationId,
@@ -395,33 +395,23 @@ export default function Chat({
             />
             <div className="composer-bottom">
               <div className="composer-options">
-                <label className="select-pill">
-                  <Layers3 size={14} />
-                  <select
-                    aria-label="选择知识空间"
-                    value={kbId}
-                    onChange={(e) => setKbId(e.target.value)}
-                    disabled={busy}
-                  >
-                    <option value="">全部知识空间</option>
-                    {bootstrap.knowledgeBases.map((kb) => (
-                      <option value={kb.id} key={kb.id}>
-                        {kb.name}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown size={12} />
-                </label>
+                <KnowledgeSpaceSelect
+                  spaces={bootstrap.knowledgeBases}
+                  value={kbId}
+                  onChange={setKbId}
+                  disabled={busy}
+                />
                 <button
                   type="button"
                   className="select-pill composer-toggle"
-                  aria-label="本次提问允许联网"
+                  aria-label="联网搜索"
                   aria-pressed={webAvailable && webSearch}
                   title={webAvailable ? "本次提问允许联网" : "当前工作空间未启用联网"}
                   disabled={busy || !webAvailable}
                   onClick={() => setWebSearch(!webSearch)}
                 >
                   <Globe2 />
+                  联网搜索
                 </button>
                 <button
                   type="button"
