@@ -35,7 +35,7 @@ export class AiProviderService {
   get rerankConfigured() { return this.enabled && Boolean(this.config.get('RERANK_URL')); }
   get webConfigured() { return Boolean(this.config.get('BOCHA_API_KEY')); }
   get langsmithConfigured() { return Boolean(this.config.get('LANGSMITH_API_KEY')); }
-  get retrievalBackend() { return this.config.get<string>('RETRIEVAL_BACKEND', 'local'); }
+  get retrievalBackend() { return 'local' as const; }
 
   private get baseUrl() {
     return this.config.get<string>('OPENAI_BASE_URL', 'https://dashscope.aliyuncs.com/compatible-mode/v1').replace(/\/$/, '');

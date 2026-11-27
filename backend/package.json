@@ -17,7 +17,7 @@
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
-    "test:e2e": "npm run build && node --test --test-timeout=90000 test/integration.cjs",
+    "test:e2e": "npm run build && node --test --test-timeout=90000 test/integration.cjs test/rag-refactor.cjs",
     "dev": "nest start --watch",
     "migrate:legacy": "node scripts/migrate-legacy.cjs",
     "probe:model": "node scripts/probe-model.cjs"

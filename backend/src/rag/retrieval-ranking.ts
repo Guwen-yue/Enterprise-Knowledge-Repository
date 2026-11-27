@@ -10,22 +10,72 @@ export function terms(text: string) {
 }
 
 export function keywordRanking(question: string, sources: RetrievedSource[]) {
-  const words = [...new Set(terms(question))];
-  if (!words.length) return [];
-  const rows = sources.map((source) => ({ source, words: terms(source.title + ' ' + source.title + ' ' + source.content) }));
-  const avg = rows.reduce((sum, row) => sum + row.words.length, 0) / (rows.length || 1);
-  const frequencies = new Map(words.map((word) => [word, rows.filter((row) => row.words.includes(word)).length]));
-  return rows.map((row) => {
-    let score = 0;
-    for (const word of words) {
-      const frequency = row.words.filter((entry) => entry === word).length;
-      if (!frequency) continue;
-      const docFrequency = frequencies.get(word)!;
-      const inverse = Math.log(1 + (rows.length - docFrequency + 0.5) / (docFrequency + 0.5));
-      score += inverse * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * row.words.length / (avg || 1)));
+  const index = new SparseIndex();
+  index.replaceDocument('', sources);
+  const allowed = new Set(sources.map((source) => source.id));
+  return index.search(question, allowed, index.statistics(allowed));
+}
+
+export interface SparseStatistics { count: number; averageLength: number }
+
+/** Single-process posting lists. Authorization is applied before corpus statistics and scoring. */
+export class SparseIndex {
+  private readonly rows = new Map<string, { source: RetrievedSource; length: number; frequencies: Map<string, number> }>();
+  private readonly documents = new Map<string, Set<string>>();
+  private readonly postings = new Map<string, Map<string, number>>();
+
+  replaceDocument(documentId: string, sources: RetrievedSource[]) {
+    for (const id of this.documents.get(documentId) || []) {
+      const row = this.rows.get(id)!;
+      for (const term of row.frequencies.keys()) {
+        const posting = this.postings.get(term)!;
+        posting.delete(id);
+        if (!posting.size) this.postings.delete(term);
+      }
+      this.rows.delete(id);
     }
-    return { ...row.source, score, channels: ['BM25'] };
-  }).filter((row) => row.score > 0).sort((a, b) => b.score - a.score);
+    this.documents.delete(documentId);
+    if (!sources.length) return;
+    this.documents.set(documentId, new Set(sources.map((source) => source.id)));
+    for (const source of sources) {
+      const words = terms(source.title + ' ' + source.title + ' ' + source.content);
+      const frequencies = new Map<string, number>();
+      for (const word of words) frequencies.set(word, (frequencies.get(word) || 0) + 1);
+      this.rows.set(source.id, { source, length: words.length, frequencies });
+      for (const [term, frequency] of frequencies) {
+        const posting = this.postings.get(term) || new Map<string, number>();
+        posting.set(source.id, frequency);
+        this.postings.set(term, posting);
+      }
+    }
+  }
+
+  statistics(allowed: Set<string>): SparseStatistics {
+    let length = 0, count = 0;
+    for (const id of allowed) {
+      const row = this.rows.get(id);
+      if (row) { length += row.length; count++; }
+    }
+    return { count, averageLength: length / (count || 1) };
+  }
+
+  search(question: string, allowed: Set<string>, statistics: SparseStatistics) {
+    const scores = new Map<string, number>();
+    for (const word of new Set(terms(question))) {
+      const posting = this.postings.get(word);
+      if (!posting) continue;
+      const matches = [...posting].filter(([id]) => allowed.has(id));
+      const inverse = Math.log(1 + (statistics.count - matches.length + 0.5) / (matches.length + 0.5));
+      for (const [id, frequency] of matches) {
+        const row = this.rows.get(id)!;
+        const score = inverse * frequency * 2.2 /
+          (frequency + 1.2 * (0.25 + 0.75 * row.length / (statistics.averageLength || 1)));
+        scores.set(id, (scores.get(id) || 0) + score);
+      }
+    }
+    return [...scores].map(([id, score]) => ({ ...this.rows.get(id)!.source, score, channels: ['BM25'] }))
+      .filter((source) => source.score > 0).sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  }
 }
 
 export interface RankedCandidate {

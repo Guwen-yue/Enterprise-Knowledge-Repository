@@ -11,6 +11,8 @@ import { DocumentChunkEntity } from './entities/document-chunk.entity';
 import { KnowledgeSpaceEntity } from './entities/knowledge-space.entity';
 import { CreateDocumentDto, CreateSpaceDto, UpdateDocumentDto } from './dto/document.dto';
 import { DocumentContentService } from './document-content.service';
+import { SparseIndex, type SparseStatistics } from '../rag/retrieval-ranking';
+import type { RetrievedSource } from '../rag/rag.types';
 
 export function splitDocument(content: string, size = 750, overlap = 120) {
   const text = content.replace(/\r\n/g, '\n').trim();
@@ -31,6 +33,8 @@ export function splitDocument(content: string, size = 750, overlap = 120) {
 @Injectable()
 export class KnowledgeService implements OnApplicationBootstrap {
   private readonly vectorIndexes = new Map<number, Promise<void>>();
+  private readonly sparse = new SparseIndex();
+  private readonly sparseVersions = new Map<string, number>();
   constructor(
     @InjectRepository(DocumentEntity)
     private readonly documentRepo: Repository<DocumentEntity>,
@@ -59,6 +63,27 @@ export class KnowledgeService implements OnApplicationBootstrap {
       'SELECT DISTINCT vector_dims(embedding_vector) AS dimensions FROM kh_rag_chunk WHERE embedding_vector IS NOT NULL',
     );
     for (const { dimensions: size } of dimensions) await this.ensureVectorIndex(size);
+    const documents = await this.documentRepo.find({ where: { deleted: false, status: 1 } });
+    for (const document of documents) await this.refreshSparseDocument(document.id);
+  }
+
+  private async refreshSparseDocument(documentId: string) {
+    const version = (this.sparseVersions.get(documentId) || 0) + 1;
+    this.sparseVersions.set(documentId, version);
+    const document = await this.documentRepo.findOneBy({ id: documentId, deleted: false, status: 1 });
+    const chunks = document ? await this.chunkRepo.find({ where: { documentId } }) : [];
+    if (this.sparseVersions.get(documentId) !== version) return;
+    const sources: RetrievedSource[] = chunks.map((chunk) => ({
+      id: chunk.id, documentId, title: document!.title, content: chunk.content, position: chunk.position,
+      score: 0, channels: [], source: 'knowledge',
+    }));
+    this.sparse.replaceDocument(documentId, sources);
+  }
+
+  sparseStatistics(ids: string[]) { return this.sparse.statistics(new Set(ids)); }
+
+  searchKeywords(question: string, ids: string[], statistics: SparseStatistics) {
+    return this.sparse.search(question, new Set(ids), statistics).slice(0, 30);
   }
 
   private async ensureVectorIndex(dimensions: number) {
@@ -187,6 +212,7 @@ export class KnowledgeService implements OnApplicationBootstrap {
       await this.contents.discard(documentId);
       throw error;
     }
+    await this.refreshSparseDocument(documentId);
     await this.audit.record(user.userId, 'document.create', documentId);
     return { id: documentId };
   }
@@ -219,6 +245,7 @@ export class KnowledgeService implements OnApplicationBootstrap {
       if (replaced) await this.contents.compensate(id, replaced.previous, replaced.version);
       throw error;
     }
+    await this.refreshSparseDocument(id);
     await this.audit.record(user.userId, 'document.update', id);
     return { id };
   }
@@ -237,6 +264,7 @@ export class KnowledgeService implements OnApplicationBootstrap {
       await manager.getRepository(DocumentEntity).update(id, { deleted: true, updateBy: user.userId });
       await manager.getRepository(DocumentChunkEntity).delete({ documentId: id });
     });
+    await this.refreshSparseDocument(id);
     try { await this.contents.softDelete(id); } catch {
       await this.audit.record(user.userId, 'document.content_cleanup_pending', id);
     }
