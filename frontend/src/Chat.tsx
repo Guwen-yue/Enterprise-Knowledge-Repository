@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Clipboard,
   FileText,
+  Globe2,
   Layers3,
   LoaderCircle,
   MessageSquare,
@@ -36,6 +37,8 @@ export default function Chat({
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(false),
     [kbId, setKbId] = useState(""),
+    [webSearch, setWebSearch] = useState(false),
+    [deepSearch, setDeepSearch] = useState(bootstrap.settings.deepSearch),
     [sources, setSources] = useState<Source[]>([]),
     [steps, setSteps] = useState<Step[]>([]),
     [selectedSource, setSelectedSource] = useState(0),
@@ -89,8 +92,11 @@ export default function Chat({
         bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
   }, [messages, busy]);
+  const webAvailable = bootstrap.capabilities.web && bootstrap.settings.webMode !== "off";
   async function send(value = question) {
     if (!value.trim() || busy) return;
+    const requestWebSearch = webAvailable && webSearch;
+    setWebSearch(false);
     setBusy(true);
     setFailure("");
     setWarnings([]);
@@ -125,7 +131,7 @@ export default function Chat({
       }
       await streamChat(
         target,
-        { question: value.trim(), kbId: kbId || undefined },
+        { question: value.trim(), kbId: kbId || undefined, webSearch: requestWebSearch, deepSearch },
         (event, data) => {
           if (event === "token")
             setMessages((all) =>
@@ -406,6 +412,27 @@ export default function Chat({
                   </select>
                   <ChevronDown size={12} />
                 </label>
+                <button
+                  type="button"
+                  className="select-pill composer-toggle"
+                  aria-label="本次提问允许联网"
+                  aria-pressed={webAvailable && webSearch}
+                  title={webAvailable ? "本次提问允许联网" : "当前工作空间未启用联网"}
+                  disabled={busy || !webAvailable}
+                  onClick={() => setWebSearch(!webSearch)}
+                >
+                  <Globe2 />
+                </button>
+                <button
+                  type="button"
+                  className="select-pill composer-toggle"
+                  aria-pressed={deepSearch}
+                  disabled={busy}
+                  onClick={() => setDeepSearch(!deepSearch)}
+                >
+                  <Network />
+                  深度检索
+                </button>
               </div>
               {busy ? (
                 <button
